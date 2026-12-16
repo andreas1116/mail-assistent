@@ -1,0 +1,29 @@
+<?xml version="1.0"?>
+<Container version="2">
+  <Name>mail-assistent</Name>
+  <Repository>ghcr.io/andreas1116/mail-assistent:latest</Repository>
+  <Registry>https://github.com/andreas1116/mail-assistent/pkgs/container/mail-assistent</Registry>
+  <Network>bridge</Network>
+  <MyIP/>
+  <Shell>sh</Shell>
+  <Privileged>false</Privileged>
+  <Support>https://github.com/andreas1116/mail-assistent/issues</Support>
+  <Project>https://github.com/andreas1116/mail-assistent</Project>
+  <Overview>Mail-Assistent: Eine KI schreibt Antwortentwürfe auf neue E-Mails und legt sie im Ordner „Entwürfe“ ab. Sie prüfen, korrigieren und senden selbst – es wird nie etwas automatisch verschickt. Funktioniert mit jedem IMAP-Postfach (z. B. Strato, Gmail, GMX, web.de) und verschiedenen KI-Anbietern (Anthropic Claude, OpenAI, Google Gemini, Mistral, lokal mit Ollama). Einstellungen, Wissensdatei, Protokoll und Probelauf über die Weboberfläche.</Overview>
+  <Category>Productivity: Tools:</Category>
+  <WebUI>http://[IP]:[PORT:8085]/</WebUI>
+  <TemplateURL>https://raw.githubusercontent.com/andreas1116/mail-assistent/main/unraid/mail-assistent.xml</TemplateURL>
+  <Icon>https://raw.githubusercontent.com/andreas1116/mail-assistent/main/app/logo.png</Icon>
+  <ExtraParams/>
+  <PostArgs/>
+  <CPUset/>
+  <DonateText/>
+  <DonateLink/>
+  <Requires/>
+  <Config Name="Weboberfläche (Port)" Target="8085" Default="8085" Mode="tcp" Description="Port der Weboberfläche. Nur im Heimnetz verwenden, nicht im Router freigeben." Type="Port" Display="always" Required="true" Mask="false">8085</Config>
+  <Config Name="Daten" Target="/config" Default="/mnt/user/appdata/mail-assistent" Mode="rw" Description="Einstellungen, Wissensdatei und Protokoll" Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/mail-assistent</Config>
+  <Config Name="Web-Passwort" Target="WEB_PASSWORT" Default="" Mode="" Description="Passwort für die Weboberfläche (Benutzername beliebig). Ohne Passwort bleibt die Weboberfläche aus." Type="Variable" Display="always" Required="true" Mask="true"/>
+  <Config Name="Zeitzone" Target="TZ" Default="Europe/Berlin" Mode="" Description="Zeitzone für Protokoll und Datumsangaben" Type="Variable" Display="advanced" Required="false" Mask="false">Europe/Berlin</Config>
+  <Config Name="PUID" Target="PUID" Default="99" Mode="" Description="Benutzer-ID für die Dateien (Unraid-Standard 99 = nobody)" Type="Variable" Display="advanced" Required="false" Mask="false">99</Config>
+  <Config Name="PGID" Target="PGID" Default="100" Mode="" Description="Gruppen-ID für die Dateien (Unraid-Standard 100 = users)" Type="Variable" Display="advanced" Required="false" Mask="false">100</Config>
+</Container>

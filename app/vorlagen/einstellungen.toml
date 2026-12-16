@@ -1,0 +1,20 @@
+# Mail-Assistent – Einstellungen
+# Am einfachsten über die Weboberfläche bearbeiten (Port 8085).
+
+[allgemein]
+intervall_minuten = 10
+wissen_datei = "wissen.txt"
+absender_name = ""
+max_zeichen_mail = 15000
+
+# KI-Modelle: In der Weboberfläche unter „KI & Allgemein“ den API-Schlüssel eintragen
+# und bei Bedarf weitere Modelle hinzufügen.
+[[ki_profil]]
+name = "Claude Haiku"
+anbieter = "anthropic"
+modell = "claude-haiku-5-5"
+api_schluessel = ""
+aufwand = "low"
+aktiv = true
+
+# Postfächer: In der Weboberfläche unter „Postfächer“ hinzufügen.

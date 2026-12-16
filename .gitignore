@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+# Eigene Daten gehören nicht ins Repository
+config/
+einstellungen.toml
+!app/vorlagen/einstellungen.toml
+zustand.json
+protokoll.txt*
+*.bak

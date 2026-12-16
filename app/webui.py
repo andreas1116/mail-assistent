@@ -1,0 +1,752 @@
+"""
+Weboberfläche für den Mail-Assistenten.
+
+Läuft im selben Container wie das Hauptprogramm (eigener Thread) und nutzt nur die
+Python-Standardbibliothek. Zugang per Passwort (Variable WEB_PASSWORT), nur fürs Heimnetz.
+"""
+
+from __future__ import annotations
+
+import base64
+import hmac
+import html
+import json
+import os
+import secrets
+import shutil
+import threading
+import time
+import tomllib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+import mail_assistent as ma
+
+CSRF = secrets.token_urlsafe(32)
+LOGO = Path(__file__).resolve().parent / "logo.png"
+MAX_FORMULAR = 3_000_000
+
+ANBIETER = ["anthropic", "openai", "gemini", "mistral", "ollama"]
+MODELL_VORSCHLAEGE = {
+    "anthropic": ["claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5"],
+}
+SERVER_VORSCHLAEGE = ["imap.strato.de", "imap.gmail.com", "imap.gmx.net", "imap.web.de", "imap.ionos.de"]
+
+
+def e(wert) -> str:
+    return html.escape("" if wert is None else str(wert), quote=True)
+
+
+# ---------------------------------------------------------------------------
+# Einstellungsdatei lesen und schreiben
+# ---------------------------------------------------------------------------
+
+
+def toml_wert(w) -> str:
+    if isinstance(w, bool):
+        return "true" if w else "false"
+    if isinstance(w, int):
+        return str(w)
+    if isinstance(w, list):
+        return "[" + ", ".join(toml_wert(x) for x in w) + "]"
+    return json.dumps(str(w), ensure_ascii=False)  # JSON-Strings sind gültige TOML-Strings
+
+
+def toml_schreiben(roh: dict) -> str:
+    teile = [
+        "# Mail-Assistent – Einstellungen",
+        "# Diese Datei wird von der Weboberfläche geschrieben. Sie kann auch von Hand bearbeitet werden.",
+        "",
+    ]
+    for abschnitt in ("allgemein", "ki", "web"):
+        if abschnitt in roh and isinstance(roh[abschnitt], dict):
+            teile.append(f"[{abschnitt}]")
+            teile += [f"{k} = {toml_wert(v)}" for k, v in roh[abschnitt].items()]
+            teile.append("")
+    for k in roh.get("ki_profil", []):
+        teile.append("[[ki_profil]]")
+        teile += [f"{s} = {toml_wert(v)}" for s, v in k.items()]
+        teile.append("")
+    for p in roh.get("postfach", []):
+        teile.append("[[postfach]]")
+        teile += [f"{k} = {toml_wert(v)}" for k, v in p.items()]
+        teile.append("")
+    return "\n".join(teile)
+
+
+class Konfig:
+    def __init__(self, pfad: Path):
+        self.pfad = pfad
+        self.sperre = threading.Lock()
+
+    def lesen(self) -> dict:
+        with open(self.pfad, "rb") as f:
+            return tomllib.load(f)
+
+    def text_speichern(self, text: str) -> None:
+        tomllib.loads(text)  # prüfen, bevor etwas überschrieben wird
+        with self.sperre:
+            if self.pfad.exists():
+                shutil.copy2(self.pfad, self.pfad.with_suffix(".toml.bak"))
+            tmp = self.pfad.with_suffix(".tmp")
+            tmp.write_text(text, encoding="utf-8")
+            tmp.replace(self.pfad)
+        ma.LOG.info("Einstellungen über die Weboberfläche gespeichert.")
+        if ma.STATUS.get("einstellungsfehler"):
+            ma.JETZT_PRUEFEN.set()  # nach behobenem Fehler nicht 5 Minuten warten
+
+    def speichern(self, roh: dict) -> None:
+        self.text_speichern(toml_schreiben(roh))
+
+
+# ---------------------------------------------------------------------------
+# HTML-Gerüst
+# ---------------------------------------------------------------------------
+
+CSS = """
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:#f6f4ef;color:#2b2b2b}
+header{background:#3d2e12;color:#fff;padding:.7rem 1rem;display:flex;flex-wrap:wrap;gap:.3rem 1rem;align-items:center}
+header b{font-size:1.1rem;margin-right:1rem}header a{color:#f5d27a;text-decoration:none;padding:.2rem .4rem;border-radius:4px}
+header a.akt{background:#5c4519;color:#fff}main{max-width:980px;margin:0 auto;padding:1rem}
+.karte{background:#fff;border-radius:8px;padding:1rem 1.2rem;margin:0 0 1rem;box-shadow:0 1px 3px rgba(0,0,0,.08)}
+h1{font-size:1.4rem;margin:.2rem 0 1rem}h2{font-size:1.1rem;margin:0 0 .7rem}
+table{border-collapse:collapse;width:100%}td,th{padding:.4rem .5rem;border-bottom:1px solid #eee;text-align:left;vertical-align:top}
+label{display:block;font-weight:600;margin:.7rem 0 .2rem}label.zeile{display:flex;gap:.5rem;align-items:center;font-weight:400}
+input[type=text],input[type=password],input[type=number],select,textarea{width:100%;padding:.5rem;border:1px solid #ccc;border-radius:6px;font:inherit}
+textarea{font-family:ui-monospace,Consolas,monospace;font-size:.9rem}
+.knopf,button{background:#c48a14;color:#fff;border:0;border-radius:6px;padding:.55rem 1rem;font:inherit;cursor:pointer;margin:.6rem .4rem 0 0;text-decoration:none;display:inline-block}
+button.grau{background:#777}button.rot{background:#b3261e}.hinweis{color:#666;font-size:.9rem;margin:.2rem 0}
+.ok{color:#1b7a2f}.fehler{color:#b3261e}.warn{color:#b26a00}.meldung{padding:.7rem 1rem;border-radius:6px;margin-bottom:1rem;white-space:pre-wrap}
+.meldung.ok{background:#e6f4ea}.meldung.fehler{background:#fce8e6}
+pre{background:#faf9f6;border:1px solid #eee;border-radius:6px;padding:.7rem;white-space:pre-wrap;word-break:break-word;font-size:.85rem;margin:.3rem 0}
+.log div{font-family:ui-monospace,Consolas,monospace;font-size:.82rem;padding:.1rem 0;border-bottom:1px solid #f3f3f3;word-break:break-word}
+.raster{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:0 1rem}
+details summary{cursor:pointer;font-weight:600;padding:.3rem 0}
+"""
+
+MENUE = [
+    ("/", "Übersicht"),
+    ("/protokoll", "Protokoll"),
+    ("/wissen", "Wissen"),
+    ("/postfaecher", "Postfächer"),
+    ("/einstellungen", "KI & Allgemein"),
+    ("/probe", "Probelauf"),
+]
+
+
+def seite(titel: str, inhalt: str, aktiv: str = "", meldung: str = "", ok: bool = True) -> bytes:
+    menue = "".join(
+        f'<a href="{u}" class="{"akt" if u == aktiv else ""}">{n}</a>' for u, n in MENUE
+    )
+    m = f'<div class="meldung {"ok" if ok else "fehler"}">{e(meldung)}</div>' if meldung else ""
+    return (
+        f'<!DOCTYPE html><html lang="de"><head><meta charset="utf-8">'
+        f'<meta name="viewport" content="width=device-width,initial-scale=1">'
+        f'<title>{e(titel)} – Mail-Assistent</title><link rel="icon" href="/logo.png"><style>{CSS}</style></head><body>' 
+        f'<header><b><img src="/logo.png" alt="" width="26" height="26" style="vertical-align:-6px;margin-right:.4rem;border-radius:5px">Mail-Assistent</b>{menue}</header>' f"<main><h1>{e(titel)}</h1>{m}{inhalt}</main></body></html>"
+    ).encode("utf-8")
+
+
+def formular(ziel: str, inhalt: str, knopf: str = "", klasse: str = "", bestaetigen: str = "") -> str:
+    b = f' onclick="return confirm({e(json.dumps(bestaetigen))})"' if bestaetigen else ""
+    k = f'<button type="submit" class="{klasse}"{b}>{e(knopf)}</button>' if knopf else ""
+    return (
+        f'<form method="post" action="{e(ziel)}"><input type="hidden" name="csrf" value="{CSRF}">'
+        f"{inhalt}{k}</form>"
+    )
+
+
+def protokoll_zeilen(ordner: Path, anzahl: int) -> list[str]:
+    pfad = ordner / "protokoll.txt"
+    if not pfad.exists():
+        return []
+    with open(pfad, "rb") as f:
+        f.seek(0, os.SEEK_END)
+        groesse = f.tell()
+        f.seek(max(0, groesse - 400_000))
+        zeilen = f.read().decode("utf-8", "replace").splitlines()
+    return zeilen[-anzahl:]
+
+
+def log_html(zeilen: list[str]) -> str:
+    teile = []
+    for z in reversed(zeilen):
+        klasse = ""
+        if " ERROR " in z:
+            klasse = "fehler"
+        elif " WARNING " in z:
+            klasse = "warn"
+        elif "Entwurf erstellt" in z:
+            klasse = "ok"
+        teile.append(f'<div class="{klasse}">{e(z)}</div>')
+    return '<div class="log">' + ("".join(teile) or "<div>Noch keine Einträge.</div>") + "</div>"
+
+
+# ---------------------------------------------------------------------------
+# Seiten
+# ---------------------------------------------------------------------------
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "MailAssistent"
+    konfig: Konfig
+    passwort: str
+
+    # --- Grundfunktionen ------------------------------------------------
+
+    def log_message(self, *args):  # keine Zugriffsprotokolle
+        pass
+
+    def angemeldet(self) -> bool:
+        kopf = self.headers.get("Authorization", "")
+        if kopf.startswith("Basic "):
+            try:
+                _, _, pw = base64.b64decode(kopf[6:]).decode("utf-8").partition(":")
+                if hmac.compare_digest(pw.encode(), self.passwort.encode()):
+                    return True
+            except (ValueError, UnicodeError):
+                pass
+        time.sleep(1)  # bremst Passwort-Raten
+        self.send_response(401)
+        self.send_header("WWW-Authenticate", 'Basic realm="Mail-Assistent", charset="UTF-8"')
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.end_headers()
+        self.wfile.write("Bitte anmelden (Benutzername beliebig, Passwort = WEB_PASSWORT).".encode())
+        return False
+
+    def senden(self, inhalt: bytes, status: int = 200) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Content-Length", str(len(inhalt)))
+        self.end_headers()
+        self.wfile.write(inhalt)
+
+    def weiter(self, ziel: str) -> None:
+        self.send_response(303)
+        self.send_header("Location", ziel)
+        self.end_headers()
+
+    def formulardaten(self) -> dict[str, str] | None:
+        laenge = int(self.headers.get("Content-Length", "0"))
+        if laenge > MAX_FORMULAR:
+            self.senden(seite("Fehler", "Daten zu groß."), 413)
+            return None
+        daten = parse_qs(self.rfile.read(laenge).decode("utf-8", "replace"), keep_blank_values=True)
+        felder = {k: v[-1] for k, v in daten.items()}
+        if not hmac.compare_digest(felder.get("csrf", ""), CSRF):
+            self.senden(seite("Fehler", "Sicherheitsprüfung fehlgeschlagen. Bitte die Seite neu laden."), 403)
+            return None
+        return felder
+
+    def do_GET(self):
+        pfad = urlparse(self.path).path
+        if pfad in ("/logo.png", "/favicon.ico"):  # Logo ohne Anmeldung (für das Unraid-Symbol)
+            daten = LOGO.read_bytes() if LOGO.exists() else b""
+            self.send_response(200 if daten else 404)
+            self.send_header("Content-Type", "image/png")
+            self.send_header("Cache-Control", "max-age=86400")
+            self.send_header("Content-Length", str(len(daten)))
+            self.end_headers()
+            self.wfile.write(daten)
+            return
+        if not self.angemeldet():
+            return
+        seiten = {
+            "/": self.uebersicht,
+            "/protokoll": self.protokoll,
+            "/wissen": self.wissen,
+            "/postfaecher": self.postfaecher,
+            "/einstellungen": self.einstellungen,
+            "/probe": self.probe,
+            "/datei": self.datei,
+        }
+        if pfad in seiten:
+            try:
+                seiten[pfad]()
+            except Exception as ex:
+                ma.LOG.exception("Fehler in der Weboberfläche")
+                self.senden(seite("Fehler", '<a href="/">Zur Übersicht</a>', meldung=str(ex), ok=False), 500)
+        else:
+            self.senden(seite("Nicht gefunden", '<a href="/">Zur Übersicht</a>'), 404)
+
+    def do_POST(self):
+        if not self.angemeldet():
+            return
+        felder = self.formulardaten()
+        if felder is None:
+            return
+        aktionen = {
+            "/jetzt": self.a_jetzt,
+            "/wissen": self.a_wissen,
+            "/postfach/speichern": self.a_postfach_speichern,
+            "/postfach/loeschen": self.a_postfach_loeschen,
+            "/postfach/test": self.a_postfach_test,
+            "/ki/aktiv": self.a_ki_aktiv,
+            "/ki/speichern": self.a_ki_speichern,
+            "/ki/loeschen": self.a_ki_loeschen,
+            "/ki/test": self.a_ki_test,
+            "/allgemein": self.a_allgemein,
+            "/protokoll/loeschen": self.a_protokoll_loeschen,
+            "/probe": self.a_probe,
+            "/datei": self.a_datei,
+        }
+        aktion = aktionen.get(urlparse(self.path).path)
+        if aktion is None:
+            self.senden(seite("Nicht gefunden", ""), 404)
+            return
+        try:
+            aktion(felder)
+        except Exception as ex:  # Fehler verständlich anzeigen statt abzubrechen
+            ma.LOG.exception("Fehler in der Weboberfläche")
+            self.senden(seite("Fehler", '<a href="/">Zur Übersicht</a>', meldung=str(ex), ok=False), 500)
+
+    # --- Hilfen -----------------------------------------------------------
+
+    def roh(self) -> tuple[dict | None, str]:
+        try:
+            return self.konfig.lesen(), ""
+        except FileNotFoundError:
+            return {"allgemein": {}, "ki": {}, "postfach": []}, ""
+        except (OSError, tomllib.TOMLDecodeError) as ex:
+            return None, f"Die Einstellungsdatei ist fehlerhaft: {ex}. Unter „Datei direkt bearbeiten“ korrigieren."
+
+    def ordner(self) -> Path:
+        return self.konfig.pfad.parent
+
+    # --- Übersicht ------------------------------------------------------
+
+    def uebersicht(self, meldung: str = "", ok: bool = True):
+        s = ma.STATUS
+        roh, fehler = self.roh()
+        profile = ma.ki_profile(roh or {})
+        ki = next((k for k in profile if k.get("aktiv")), profile[0] if profile else {})
+        heute = time.strftime("%d.%m.%Y")
+        zeilen = protokoll_zeilen(self.ordner(), 3000)
+        entwuerfe_heute = sum(1 for z in zeilen if z.startswith(heute) and "Entwurf erstellt" in z)
+        fehler_heute = sum(1 for z in zeilen if z.startswith(heute) and " ERROR " in z)
+
+        zustand = '<span class="warn">prüft gerade …</span>' if s["laeuft"] else '<span class="ok">bereit</span>'
+        if s["einstellungsfehler"]:
+            zustand = f'<span class="fehler">Einstellungen fehlerhaft: {e(s["einstellungsfehler"])}</span>'
+        karte1 = f"""<div class="karte"><h2>Status</h2><table>
+<tr><td>Zustand</td><td>{zustand}</td></tr>
+<tr><td>Läuft seit</td><td>{e(s['gestartet'] or '–')}</td></tr>
+<tr><td>Letzte Prüfung</td><td>{e(s['letzter_lauf'] or '–')}</td></tr>
+<tr><td>Nächste Prüfung</td><td>{e(s['naechster_lauf'] or '–')}</td></tr>
+<tr><td>Aktive KI</td><td>{e(ki.get('name', '–'))} <span class="hinweis">({e(ki.get('anbieter', '–'))} / {e(ki.get('modell', '–'))})</span></td></tr>
+<tr><td>Heute</td><td><b>{entwuerfe_heute}</b> {'Entwurf' if entwuerfe_heute == 1 else 'Entwürfe'} erstellt{f', <span class="fehler">{fehler_heute} Fehler</span>' if fehler_heute else ''}</td></tr>
+</table>{formular('/jetzt', '', 'Jetzt prüfen')}</div>"""
+
+        reihen = ""
+        for p in (roh or {}).get("postfach", []):
+            name = p.get("name", "")
+            st = s["postfaecher"].get(name)
+            if not p.get("aktiv", True):
+                erg = '<span class="hinweis">ausgeschaltet</span>'
+            elif st:
+                erg = f'<span class="{"ok" if st["ok"] else "fehler"}">{e(st["meldung"])}</span><div class="hinweis">{e(st["zeit"])}</div>'
+            else:
+                erg = '<span class="hinweis">noch nicht geprüft</span>'
+            reihen += f"<tr><td><b>{e(name)}</b><div class='hinweis'>{e(p.get('adresse', ''))}</div></td><td>{erg}</td></tr>"
+        karte2 = f'<div class="karte"><h2>Postfächer</h2><table>{reihen or "<tr><td>Kein Postfach eingetragen.</td></tr>"}</table></div>'
+        karte3 = f'<div class="karte"><h2>Letzte Ereignisse</h2>{log_html(zeilen[-15:])}<a class="knopf" href="/protokoll">Ganzes Protokoll</a></div>'
+        self.senden(seite("Übersicht", karte1 + karte2 + karte3, "/", meldung or fehler, ok and not fehler))
+
+    def a_jetzt(self, f):
+        ma.JETZT_PRUEFEN.set()
+        self.uebersicht("Prüfung gestartet. Ergebnis erscheint in wenigen Sekunden – Seite neu laden.")
+
+    # --- Protokoll ------------------------------------------------------
+
+    def protokoll(self, meldung: str = ""):
+        zeilen = protokoll_zeilen(self.ordner(), 400)
+        loeschen = formular("/protokoll/loeschen", "", "Protokoll löschen", "rot", "Das gesamte Protokoll wirklich löschen?")
+        inhalt = (
+            f'<div class="karte"><p class="hinweis">Neueste Einträge oben. Grün = Entwurf erstellt, rot = Fehler.</p>'
+            f"{log_html(zeilen)}{loeschen}</div>"
+        )
+        self.senden(seite("Protokoll", inhalt, "/protokoll", meldung))
+
+    def a_protokoll_loeschen(self, f):
+        ordner = self.ordner()
+        haupt = ordner / "protokoll.txt"
+        if haupt.exists():
+            with open(haupt, "w", encoding="utf-8"):
+                pass  # Datei leeren (das Programm schreibt danach einfach weiter)
+        for alt in ordner.glob("protokoll.txt.*"):
+            alt.unlink(missing_ok=True)
+        ma.LOG.info("Protokoll über die Weboberfläche gelöscht.")
+        self.protokoll("Protokoll gelöscht.")
+
+    # --- Wissen -----------------------------------------------------------
+
+    def wissen_pfad(self) -> Path:
+        roh, _ = self.roh()
+        name = ((roh or {}).get("allgemein", {}) or {}).get("wissen_datei", "wissen.txt")
+        pfad = (self.ordner() / name).resolve()
+        if self.ordner().resolve() not in pfad.parents:
+            raise ValueError("Wissensdatei muss im Konfigurationsordner liegen.")
+        return pfad
+
+    def wissen(self, meldung: str = "", ok: bool = True):
+        pfad = self.wissen_pfad()
+        text = pfad.read_text(encoding="utf-8") if pfad.exists() else ""
+        inhalt = formular(
+            "/wissen",
+            f'<p class="hinweis">Datei: {e(pfad.name)} – Änderungen gelten ab der nächsten E-Mail. '
+            f"Vor dem Speichern wird eine Sicherungskopie angelegt (.bak).</p>"
+            f'<textarea name="text" rows="32">{e(text)}</textarea>',
+            "Speichern",
+        )
+        self.senden(seite("Wissensdatei", f'<div class="karte">{inhalt}</div>', "/wissen", meldung, ok))
+
+    def a_wissen(self, f):
+        pfad = self.wissen_pfad()
+        text = f.get("text", "").replace("\r\n", "\n")
+        if pfad.exists():
+            shutil.copy2(pfad, pfad.with_suffix(pfad.suffix + ".bak"))
+        pfad.write_text(text, encoding="utf-8")
+        ma.LOG.info("Wissensdatei über die Weboberfläche gespeichert.")
+        self.wissen("Gespeichert.")
+
+    # --- Postfächer -------------------------------------------------------
+
+    def postfach_formular(self, i: int | None, p: dict) -> str:
+        neu = i is None
+        pw_hinweis = "gespeichert ✓ – leer lassen, um es beizubehalten" if p.get("passwort") else "noch nicht eingetragen"
+        server_liste = "".join(f'<option value="{s}">' for s in SERVER_VORSCHLAEGE)
+        felder = f"""
+<input type="hidden" name="index" value="{'' if neu else i}">
+<label class="zeile"><input type="checkbox" name="aktiv" {'checked' if p.get('aktiv', True) else ''}> aktiv (wird regelmäßig geprüft)</label>
+<div class="raster">
+<div><label>Name (kurz, ohne Leerzeichen)</label><input type="text" name="name" value="{e(p.get('name', ''))}" required pattern="[A-Za-z0-9_-]+"></div>
+<div><label>E-Mail-Adresse</label><input type="text" name="adresse" value="{e(p.get('adresse', ''))}" required></div>
+<div><label>IMAP-Server</label><input type="text" name="server" list="server" value="{e(p.get('server', 'imap.strato.de'))}" required><datalist id="server">{server_liste}</datalist></div>
+<div><label>Port</label><input type="number" name="port" value="{e(p.get('port', 993))}"></div>
+<div><label>Passwort</label><input type="password" name="passwort" autocomplete="new-password" placeholder="{e(pw_hinweis)}"></div>
+<div><label>Benutzername (nur falls anders als Adresse)</label><input type="text" name="benutzer" value="{e(p.get('benutzer', ''))}"></div>
+</div>
+<details><summary>Weitere Optionen</summary>
+<label>Weitere Adressen dieses Postfachs (mit Komma getrennt)</label><input type="text" name="weitere_adressen" value="{e(', '.join(p.get('weitere_adressen', [])))}">
+<label>Entwürfe-Ordner (leer = automatisch)</label><input type="text" name="entwuerfe_ordner" value="{e(p.get('entwuerfe_ordner', ''))}">
+<label>Absendername (leer = wie unter „KI &amp; Allgemein“)</label><input type="text" name="absender_name" value="{e(p.get('absender_name', ''))}">
+<label class="zeile"><input type="checkbox" name="nur_an_diese_adressen" {'checked' if p.get('nur_an_diese_adressen') else ''}> nur E-Mails beantworten, die direkt an dieses Postfach gingen (für Gmail mit abgerufenen Fremd-Postfächern)</label>
+</details>"""
+        teile = formular("/postfach/speichern", felder, "Hinzufügen" if neu else "Speichern")
+        if not neu:
+            teile += '<div style="display:flex;flex-wrap:wrap">'
+            teile += formular("/postfach/test", f'<input type="hidden" name="index" value="{i}">', "Verbindung testen", "grau")
+            teile += formular(
+                "/postfach/loeschen", f'<input type="hidden" name="index" value="{i}">', "Löschen", "rot",
+                f"Postfach „{p.get('name', '')}“ wirklich löschen?",
+            )
+            teile += "</div>"
+        return teile
+
+    def postfaecher(self, meldung: str = "", ok: bool = True, test: str = ""):
+        roh, fehler = self.roh()
+        if roh is None:
+            self.senden(seite("Postfächer", self.datei_link(), "/postfaecher", fehler, False))
+            return
+        karten = ""
+        if test:
+            karten += f'<div class="karte"><h2>Testergebnis</h2><pre>{e(test)}</pre></div>'
+        for i, p in enumerate(roh.get("postfach", [])):
+            karten += f'<div class="karte"><h2>{e(p.get("name", ""))} – {e(p.get("adresse", ""))}</h2>{self.postfach_formular(i, p)}</div>'
+        karten += f'<div class="karte"><details><summary>➕ Neues Postfach hinzufügen</summary>{self.postfach_formular(None, {"port": 993})}</details></div>'
+        self.senden(seite("Postfächer", karten, "/postfaecher", meldung, ok))
+
+    def a_postfach_speichern(self, f):
+        roh = self.konfig.lesen() if self.konfig.pfad.exists() else {"allgemein": {}, "ki": {}, "postfach": []}
+        liste = roh.setdefault("postfach", [])
+        idx = f.get("index", "")
+        alt = liste[int(idx)] if idx.isdigit() and int(idx) < len(liste) else {}
+        name = f.get("name", "").strip()
+        if not name or not all(c.isalnum() or c in "_-" for c in name):
+            raise ValueError("Der Name darf nur Buchstaben, Ziffern, - und _ enthalten.")
+        for j, p in enumerate(liste):
+            if p.get("name") == name and str(j) != idx:
+                raise ValueError(f"Es gibt schon ein Postfach mit dem Namen „{name}“.")
+        neu = dict(alt)
+        neu.update(
+            {
+                "name": name,
+                "aktiv": "aktiv" in f,
+                "adresse": f.get("adresse", "").strip(),
+                "server": f.get("server", "").strip(),
+                "port": int(f.get("port") or 993),
+            }
+        )
+        if f.get("passwort"):
+            neu["passwort"] = f["passwort"]
+        for feld in ("benutzer", "entwuerfe_ordner", "absender_name"):
+            wert = f.get(feld, "").strip()
+            if wert:
+                neu[feld] = wert
+            else:
+                neu.pop(feld, None)
+        weitere = [a.strip() for a in f.get("weitere_adressen", "").split(",") if a.strip()]
+        if weitere:
+            neu["weitere_adressen"] = weitere
+        else:
+            neu.pop("weitere_adressen", None)
+        if "nur_an_diese_adressen" in f:
+            neu["nur_an_diese_adressen"] = True
+        else:
+            neu.pop("nur_an_diese_adressen", None)
+        if alt:
+            liste[int(idx)] = neu
+        else:
+            liste.append(neu)
+        self.konfig.speichern(roh)
+        self.postfaecher(f"Postfach „{name}“ gespeichert.")
+
+    def a_postfach_loeschen(self, f):
+        roh = self.konfig.lesen()
+        liste = roh.get("postfach", [])
+        i = int(f.get("index", "-1"))
+        if not 0 <= i < len(liste):
+            raise ValueError("Postfach nicht gefunden.")
+        name = liste.pop(i).get("name", "")
+        self.konfig.speichern(roh)
+        self.postfaecher(f"Postfach „{name}“ gelöscht.")
+
+    def a_postfach_test(self, f):
+        einst = ma.lade_einstellungen(self.konfig.pfad)
+        i = int(f.get("index", "-1"))
+        if not 0 <= i < len(einst.postfaecher):
+            raise ValueError("Postfach nicht gefunden.")
+        p = einst.postfaecher[i]
+        ok, text = ma.verbindung_testen(p)
+        self.postfaecher(
+            f"Verbindung zu „{p.name}“: {'erfolgreich' if ok else 'Problem – siehe Testergebnis'}", ok, text
+        )
+
+    # --- KI & Allgemein -------------------------------------------------
+
+    def profil_formular(self, i: int | None, k: dict, alle: list[dict]) -> str:
+        neu = i is None
+        anbieter = k.get("anbieter", "anthropic")
+        opt = "".join(f'<option {"selected" if a == anbieter else ""}>{a}</option>' for a in ANBIETER)
+        vorschlaege = "".join(f'<option value="{m}">' for v in MODELL_VORSCHLAEGE.values() for m in v)
+        aufwand = k.get("aufwand", "low")
+        aopt = "".join(f'<option {"selected" if a == aufwand else ""}>{a}</option>' for a in ("low", "medium", "high"))
+        if k.get("api_schluessel"):
+            hinweis = "gespeichert ✓ – leer lassen, um ihn beizubehalten"
+        else:
+            hinweis = "leer = Schlüssel eines anderen Eintrags mit gleichem Anbieter verwenden"
+        felder = f"""<input type="hidden" name="index" value="{'' if neu else i}">
+<div class="raster">
+<div><label>Bezeichnung</label><input type="text" name="name" value="{e(k.get('name', ''))}" required placeholder="z. B. Claude Haiku"></div>
+<div><label>Anbieter</label><select name="anbieter">{opt}</select></div>
+<div><label>Modell</label><input type="text" name="modell" list="modelle" value="{e(k.get('modell', ''))}" required><datalist id="modelle">{vorschlaege}</datalist></div>
+<div><label>API-Schlüssel</label><input type="password" name="api_schluessel" autocomplete="new-password" placeholder="{e(hinweis)}"></div>
+<div><label>Aufwand (nur Anthropic)</label><select name="aufwand">{aopt}</select></div>
+<div><label>Basis-URL (nur Ollama / eigene Server)</label><input type="text" name="basis_url" value="{e(k.get('basis_url', ''))}" placeholder="z. B. http://192.168.1.10:11434/v1"></div>
+</div>"""
+        teile = formular("/ki/speichern", felder, "Hinzufügen" if neu else "Speichern")
+        if not neu:
+            teile += '<div style="display:flex;flex-wrap:wrap">'
+            teile += formular("/ki/test", f'<input type="hidden" name="index" value="{i}">', "Testen", "grau")
+            if len(alle) > 1:
+                teile += formular(
+                    "/ki/loeschen", f'<input type="hidden" name="index" value="{i}">', "Löschen", "rot",
+                    f"KI-Eintrag „{k.get('name', '')}“ wirklich löschen?",
+                )
+            teile += "</div>"
+        return teile
+
+    def einstellungen(self, meldung: str = "", ok: bool = True):
+        roh, fehler = self.roh()
+        if roh is None:
+            self.senden(seite("KI & Allgemein", self.datei_link(), "/einstellungen", fehler, False))
+            return
+        profile = ma.ki_profile(roh)
+        aktiv = next((j for j, k in enumerate(profile) if k.get("aktiv")), 0)
+        # Auswahl der aktiven KI
+        reihen = "".join(
+            f'<label class="zeile"><input type="radio" name="aktiv" value="{j}" {"checked" if j == aktiv else ""}> '
+            f'<b>{e(k.get("name", ""))}</b> <span class="hinweis">{e(k.get("anbieter", ""))} / {e(k.get("modell", ""))}</span></label>'
+            for j, k in enumerate(profile)
+        )
+        inhalt = ""
+        if profile:
+            inhalt += (
+                '<div class="karte"><h2>Aktive KI</h2><p class="hinweis">Diese KI schreibt die Entwürfe. '
+                "Wechsel gilt ab dem nächsten Durchlauf.</p>"
+                + formular("/ki/aktiv", reihen, "Auswahl übernehmen")
+                + "</div>"
+            )
+        for j, k in enumerate(profile):
+            titel = f"{e(k.get('name', ''))}" + (' <span class="ok">✓ aktiv</span>' if j == aktiv else "")
+            inhalt += f'<div class="karte"><details {"open" if j == aktiv else ""}><summary>{titel}</summary>{self.profil_formular(j, k, profile)}</details></div>'
+        inhalt += f'<div class="karte"><details {"open" if not profile else ""}><summary>➕ Weiteres KI-Modell hinzufügen</summary>{self.profil_formular(None, {}, profile)}</details></div>'
+        inhalt += '<p class="hinweis">Claude: claude-haiku-5-5 (sehr günstig), claude-sonnet-5-5 (bessere Texte), claude-opus-5-5 (am stärksten). Bei Gemini, OpenAI, Mistral den Modellnamen laut Anbieter eintragen.</p>'
+
+        allg = roh.get("allgemein", {})
+        felder = f"""<div class="raster">
+<div><label>Prüfen alle … Minuten</label><input type="number" name="intervall_minuten" min="1" value="{e(allg.get('intervall_minuten', 10))}"></div>
+<div><label>Absendername</label><input type="text" name="absender_name" value="{e(allg.get('absender_name', ''))}"></div>
+<div><label>Max. Zeichen pro E-Mail</label><input type="number" name="max_zeichen_mail" min="1000" value="{e(allg.get('max_zeichen_mail', 15000))}"></div>
+</div>"""
+        inhalt += f'<div class="karte"><h2>Allgemein</h2>{formular("/allgemein", felder, "Speichern")}</div>'
+        inhalt += f'<div class="karte"><h2>Für Fortgeschrittene</h2>{self.datei_link()}</div>'
+        self.senden(seite("KI & Allgemein", inhalt, "/einstellungen", meldung or fehler, ok and not fehler))
+
+    def profile_speichern(self, roh: dict, profile: list[dict]) -> None:
+        if profile and not any(k.get("aktiv") for k in profile):
+            profile[0]["aktiv"] = True
+        roh.pop("ki", None)
+        roh["ki_profil"] = profile
+        self.konfig.speichern(roh)
+
+    def roh_fuer_aenderung(self) -> dict:
+        return self.konfig.lesen() if self.konfig.pfad.exists() else {"postfach": []}
+
+    def a_ki_aktiv(self, f):
+        roh = self.roh_fuer_aenderung()
+        profile = ma.ki_profile(roh)
+        j = int(f.get("aktiv", "-1"))
+        if not 0 <= j < len(profile):
+            raise ValueError("KI-Eintrag nicht gefunden.")
+        for n, k in enumerate(profile):
+            k["aktiv"] = n == j
+        self.profile_speichern(roh, profile)
+        self.einstellungen(f"Aktive KI: {profile[j].get('name', '')}. Gilt ab dem nächsten Durchlauf.")
+
+    def a_ki_speichern(self, f):
+        roh = self.roh_fuer_aenderung()
+        profile = ma.ki_profile(roh)
+        idx = f.get("index", "")
+        alt = profile[int(idx)] if idx.isdigit() and int(idx) < len(profile) else None
+        if f.get("anbieter") not in ANBIETER:
+            raise ValueError("Unbekannter Anbieter.")
+        name = f.get("name", "").strip() or f.get("modell", "").strip()
+        k = dict(alt or {})
+        k.update({
+            "name": name,
+            "anbieter": f["anbieter"],
+            "modell": f.get("modell", "").strip(),
+            "aufwand": f.get("aufwand", "low"),
+            "aktiv": bool(alt and alt.get("aktiv")) or not profile,
+        })
+        if f.get("api_schluessel", "").strip():
+            k["api_schluessel"] = f["api_schluessel"].strip()
+        if f.get("basis_url", "").strip():
+            k["basis_url"] = f["basis_url"].strip()
+        else:
+            k.pop("basis_url", None)
+        if alt is not None:
+            profile[int(idx)] = k
+        else:
+            profile.append(k)
+        self.profile_speichern(roh, profile)
+        self.einstellungen(f"KI-Eintrag „{name}“ gespeichert.")
+
+    def a_ki_loeschen(self, f):
+        roh = self.roh_fuer_aenderung()
+        profile = ma.ki_profile(roh)
+        j = int(f.get("index", "-1"))
+        if not 0 <= j < len(profile) or len(profile) < 2:
+            raise ValueError("Dieser Eintrag kann nicht gelöscht werden.")
+        name = profile.pop(j).get("name", "")
+        self.profile_speichern(roh, profile)
+        self.einstellungen(f"KI-Eintrag „{name}“ gelöscht.")
+
+    def a_ki_test(self, f):
+        roh = self.konfig.lesen()
+        profile = ma.ki_profile(roh)
+        j = int(f.get("index", "-1"))
+        if not 0 <= j < len(profile):
+            raise ValueError("KI-Eintrag nicht gefunden.")
+        try:
+            ok, text = ma.ki_testen(ma.KI(ma.schluessel_ergaenzen(profile[j], profile)))
+        except Exception as ex:
+            ok, text = False, str(ex)
+        self.einstellungen(f"Test „{profile[j].get('name', '')}“: {text}", ok)
+
+    def a_allgemein(self, f):
+        roh = self.roh_fuer_aenderung()
+        allg = roh.setdefault("allgemein", {})
+        allg["intervall_minuten"] = max(1, int(f.get("intervall_minuten") or 10))
+        allg["absender_name"] = f.get("absender_name", "").strip()
+        allg["max_zeichen_mail"] = max(1000, int(f.get("max_zeichen_mail") or 15000))
+        allg.setdefault("wissen_datei", "wissen.txt")
+        self.konfig.speichern(roh)
+        self.einstellungen("Gespeichert. Gilt ab dem nächsten Durchlauf.")
+
+    # --- Datei direkt bearbeiten ----------------------------------------
+
+    def datei_link(self) -> str:
+        return '<a class="knopf grau" href="/datei">Einstellungsdatei direkt bearbeiten</a>'
+
+    def datei(self, meldung: str = "", ok: bool = True, text: str | None = None):
+        if text is None:
+            text = self.konfig.pfad.read_text(encoding="utf-8") if self.konfig.pfad.exists() else ""
+        inhalt = formular(
+            "/datei",
+            '<p class="hinweis">Achtung: Hier stehen auch Passwörter und der API-Schlüssel. '
+            "Die Datei wird vor dem Speichern geprüft; bei Fehlern wird nichts überschrieben.</p>"
+            f'<textarea name="text" rows="34">{e(text)}</textarea>',
+            "Prüfen und speichern",
+        )
+        self.senden(seite("Einstellungsdatei", f'<div class="karte">{inhalt}</div>', "", meldung, ok))
+
+    def a_datei(self, f):
+        text = f.get("text", "").replace("\r\n", "\n")
+        try:
+            self.konfig.text_speichern(text)
+        except tomllib.TOMLDecodeError as ex:
+            self.datei(f"Nicht gespeichert – Fehler in der Datei: {ex}", False, text)
+            return
+        self.datei("Gespeichert.")
+
+    # --- Probelauf --------------------------------------------------------
+
+    def probe(self, meldung: str = "", ok: bool = True, ergebnisse: list | None = None):
+        roh, fehler = self.roh()
+        namen = [p.get("name", "") for p in (roh or {}).get("postfach", [])]
+        opt = "".join(f"<option>{e(n)}</option>" for n in namen)
+        felder = f"""<p class="hinweis">Beantwortet die letzten E-Mails eines Postfachs testweise. Es wird <b>nichts gespeichert</b>
+und nichts verschickt. Die E-Mails werden dabei an die eingestellte KI geschickt.</p>
+<div class="raster"><div><label>Postfach</label><select name="postfach">{opt}</select></div>
+<div><label>Anzahl der letzten E-Mails</label><select name="anzahl"><option>1</option><option selected>3</option><option>5</option></select></div></div>"""
+        inhalt = f'<div class="karte">{formular("/probe", felder, "Probelauf starten")}</div>'
+        for erg in ergebnisse or []:
+            teile = f"<h2>{e(erg['info'])}</h2>"
+            if erg.get("text") is not None:
+                teile += f"<details><summary>Text der E-Mail (so sieht ihn die KI)</summary><pre>{e(erg['text'][:3000] or '(LEER – kein Text erkannt!)')}</pre></details>"
+            if "entwurf" in erg:
+                d = erg["entwurf"]
+                teile += f"<pre>Von: {e(d['von'])}\nAn: {e(d['an'])}\nBetreff: {e(d['betreff'])}\n\n{e(d['inhalt'])}</pre>"
+            elif erg.get("antwort"):
+                teile += f"<p class='hinweis'>Antwort der KI: {e(erg['antwort'][:500])}</p>"
+            inhalt += f'<div class="karte">{teile}</div>'
+        self.senden(seite("Probelauf", inhalt, "/probe", meldung or fehler, ok and not fehler))
+
+    def a_probe(self, f):
+        einst = ma.lade_einstellungen(self.konfig.pfad)
+        postfach = next((p for p in einst.postfaecher if p.name == f.get("postfach")), None)
+        if postfach is None:
+            raise ValueError("Postfach nicht gefunden.")
+        anzahl = min(5, max(1, int(f.get("anzahl") or 3)))
+        try:
+            ergebnisse = ma.probe_ergebnisse(postfach, einst, ma.KI(einst.ki), anzahl)
+        except Exception as ex:
+            self.probe(f"Probelauf fehlgeschlagen: {ex}", False)
+            return
+        self.probe(f"Probelauf für „{postfach.name}“ fertig – nichts wurde gespeichert.", True, ergebnisse)
+
+
+def starten(config_pfad: Path, port: int, passwort: str) -> ThreadingHTTPServer:
+    konfig = Konfig(config_pfad)
+    handler = type("H", (Handler,), {"konfig": konfig, "passwort": passwort})
+    server = ThreadingHTTPServer(("0.0.0.0", port), handler)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, name="webui", daemon=True).start()
+    return server
