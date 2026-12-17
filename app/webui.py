@@ -505,7 +505,8 @@ class Handler(BaseHTTPRequestHandler):
     def entwuerfe(self, meldung: str = "", ok: bool = True):
         """Zeigt die Entwürfe, die tatsächlich auf dem Mail-Server liegen."""
         einst = ma.lade_einstellungen(self.konfig.pfad)
-        postfaecher = [p for p in einst.postfaecher if p.aktiv]
+        ziele = {p.entwuerfe_postfach for p in einst.postfaecher if p.aktiv and p.entwuerfe_postfach}
+        postfaecher = [p for p in einst.postfaecher if p.aktiv or p.name in ziele]
         from concurrent.futures import ThreadPoolExecutor
 
         def holen(p):
@@ -573,7 +574,7 @@ class Handler(BaseHTTPRequestHandler):
         f = felder or {k: v[-1] for k, v in q.items()}
         einst, p = self.postfach_aus_index(f.get("p", ""))
         uid = int(f.get("uid") or 0)
-        d = ma.entwurf_laden(p, uid)
+        d = ma.entwurf_laden(p, uid, ma.quellen_von(p, einst))
         an = f.get("an", d["an"]) if felder else d["an"]
         betreff = f.get("betreff", d["betreff"]) if felder else d["betreff"]
         text = f.get("text", d["text"]) if felder else d["text"]
@@ -618,7 +619,7 @@ class Handler(BaseHTTPRequestHandler):
         uid = int(f.get("uid") or 0)
         aktion = f.get("aktion", "")
         if aktion == "senden":
-            meldung = ma.entwurf_senden(p, uid, f.get("an", ""), f.get("betreff", ""), f.get("text", ""))
+            meldung = ma.entwurf_senden(p, uid, f.get("an", ""), f.get("betreff", ""), f.get("text", ""), ma.quellen_von(p, einst))
             self.weiter("/entwuerfe?info=" + quote(meldung, safe=""))
         elif aktion == "speichern":
             neu_uid = ma.entwurf_speichern(p, uid, f.get("an", ""), f.get("betreff", ""), f.get("text", ""))
@@ -737,8 +738,13 @@ class Handler(BaseHTTPRequestHandler):
 
     # --- Postfächer -------------------------------------------------------
 
-    def postfach_formular(self, i: int | None, p: dict) -> str:
+    def postfach_formular(self, i: int | None, p: dict, alle: list[dict] | None = None) -> str:
         neu = i is None
+        gewaehlt = p.get("entwuerfe_postfach", "")
+        andere = [a.get("name", "") for a in (alle or []) if a.get("name") and a.get("name") != p.get("name")]
+        ablage_optionen = '<option value="">dieses Postfach</option>' + "".join(
+            f'<option value="{e(n)}" {"selected" if n == gewaehlt else ""}>{e(n)}</option>' for n in andere
+        )
         pw_hinweis = "" if p.get("passwort") else "noch nicht eingetragen"
         server_liste = "".join(f'<option value="{s}">' for s in SERVER_VORSCHLAEGE)
         felder = f"""
@@ -758,6 +764,8 @@ class Handler(BaseHTTPRequestHandler):
 <label>Absendername (leer = wie unter „KI &amp; Allgemein“)</label><input type="text" name="absender_name" value="{e(p.get('absender_name', ''))}">
 <div class="raster"><div><label>Postausgang (SMTP, leer = automatisch, z. B. smtp.strato.de)</label><input type="text" name="smtp_server" value="{e(p.get('smtp_server', ''))}"></div>
 <div><label>SMTP-Port (465 = SSL, 587 = STARTTLS)</label><input type="number" name="smtp_port" value="{e(p.get('smtp_port', 465))}"></div>
+<div><label>Entwürfe ablegen in Postfach</label><select name="entwuerfe_postfach">{ablage_optionen}</select>
+<div class="hinweis">z. B. Gmail: Die Mails werden weiter hier gelesen, die Entwürfe erscheinen aber im Entwürfe-Ordner des gewählten Postfachs.</div></div>
 <div><label>Gesendet-Ordner (leer = automatisch)</label><input type="text" name="gesendet_ordner" value="{e(p.get('gesendet_ordner', ''))}"></div></div>
 <label class="zeile"><input type="checkbox" name="nur_an_diese_adressen" {'checked' if p.get('nur_an_diese_adressen') else ''}> nur E-Mails beantworten, die direkt an dieses Postfach gingen (für Gmail mit abgerufenen Fremd-Postfächern)</label>
 </details>"""
@@ -780,9 +788,17 @@ class Handler(BaseHTTPRequestHandler):
         karten = ""
         if test:
             karten += f'<div class="karte"><h2>Testergebnis</h2><pre>{e(test)}</pre></div>'
+        alle = roh.get("postfach", [])
+        ziele = {a.get("entwuerfe_postfach") for a in alle if a.get("aktiv", True) and a.get("entwuerfe_postfach")}
+        for a in alle:
+            if a.get("name") in ziele and a.get("aktiv", True) and not a.get("nur_an_diese_adressen"):
+                karten += (f'<div class="meldung fehler">Achtung: „{e(a.get("name"))}“ dient als Ablage für Entwürfe und wird '
+                           'gleichzeitig selbst geprüft. Abgerufene Kopien bekämen dort einen zweiten Entwurf. '
+                           'Bitte bei diesem Postfach den Haken „aktiv“ entfernen (die Ablage funktioniert trotzdem) '
+                           'oder unter „Weitere Optionen“ „nur E-Mails beantworten, die direkt an dieses Postfach gingen“ setzen.</div>')
         for i, p in enumerate(roh.get("postfach", [])):
-            karten += f'<div class="karte"><h2>{e(p.get("name", ""))} – {e(p.get("adresse", ""))}</h2>{self.postfach_formular(i, p)}</div>'
-        karten += f'<div class="karte"><details><summary>➕ Neues Postfach hinzufügen</summary>{self.postfach_formular(None, {"port": 993})}</details></div>'
+            karten += f'<div class="karte"><h2>{e(p.get("name", ""))} – {e(p.get("adresse", ""))}</h2>{self.postfach_formular(i, p, roh.get("postfach", []))}</div>'
+        karten += f'<div class="karte"><details><summary>➕ Neues Postfach hinzufügen</summary>{self.postfach_formular(None, {"port": 993}, roh.get("postfach", []))}</details></div>'
         self.senden(seite("Postfächer", karten, "/postfaecher", meldung, ok))
 
     def a_postfach_speichern(self, f):
@@ -814,7 +830,7 @@ class Handler(BaseHTTPRequestHandler):
             neu["smtp_port"] = int(f["smtp_port"])
         else:
             neu.pop("smtp_port", None)
-        for feld in ("benutzer", "entwuerfe_ordner", "absender_name", "smtp_server", "gesendet_ordner"):
+        for feld in ("benutzer", "entwuerfe_ordner", "absender_name", "smtp_server", "gesendet_ordner", "entwuerfe_postfach"):
             wert = f.get(feld, "").strip()
             if wert:
                 neu[feld] = wert

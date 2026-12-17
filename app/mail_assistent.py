@@ -104,6 +104,7 @@ class Postfach:
     smtp_server: str = ""  # leer = aus dem IMAP-Server abgeleitet (imap.strato.de → smtp.strato.de)
     smtp_port: int = 465
     gesendet_ordner: str = ""  # leer = automatisch erkennen
+    entwuerfe_postfach: str = ""  # Name eines anderen Postfachs (z. B. Gmail), in dem die Entwürfe abgelegt werden
 
     @property
     def smtp(self) -> str:
@@ -187,6 +188,7 @@ def lade_einstellungen(pfad: Path) -> Einstellungen:
                 smtp_server=p.get("smtp_server", ""),
                 smtp_port=int(p.get("smtp_port", 465)),
                 gesendet_ordner=p.get("gesendet_ordner", ""),
+                entwuerfe_postfach=p.get("entwuerfe_postfach", ""),
             )
         )
     return Einstellungen(
@@ -958,6 +960,32 @@ def jetzt_text() -> str:
 # ---------------------------------------------------------------------------
 
 
+def entwurf_ziel(postfach: Postfach, einst: Einstellungen) -> Postfach:
+    """Postfach, in dem die Entwürfe dieses Postfachs abgelegt werden (meist es selbst)."""
+    if not postfach.entwuerfe_postfach or postfach.entwuerfe_postfach == postfach.name:
+        return postfach
+    for p in einst.postfaecher:
+        if p.name == postfach.entwuerfe_postfach:
+            return p
+    raise RuntimeError(f"Postfach „{postfach.entwuerfe_postfach}“ für die Entwürfe gibt es nicht (mehr).")
+
+
+def entwurf_ablage_oeffnen(imap: imaplib.IMAP4, postfach: Postfach, einst: Einstellungen):
+    """Gibt (Verbindung, Ziel-Postfach, Entwürfe-Ordner) zurück; öffnet bei Bedarf das andere Postfach."""
+    ziel = entwurf_ziel(postfach, einst)
+    if ziel is postfach:
+        return imap, postfach, finde_entwuerfe_ordner(imap, postfach)
+    ziel_imap = verbinden(ziel)
+    try:
+        return ziel_imap, ziel, finde_entwuerfe_ordner(ziel_imap, ziel)
+    except Exception:
+        try:
+            ziel_imap.logout()
+        except (imaplib.IMAP4.error, OSError):
+            pass
+        raise
+
+
 def postfach_durchlaufen(postfach: Postfach, einst: Einstellungen, ki: KI, zustand: Zustand) -> str:
     """Bearbeitet neue E-Mails eines Postfachs. Gibt eine kurze Zusammenfassung zurück."""
     LOG.info("[%s] prüfe %s", postfach.name, postfach.adresse)
@@ -976,6 +1004,7 @@ def postfach_durchlaufen(postfach: Postfach, einst: Einstellungen, ki: KI, zusta
             return "keine neuen E-Mails"
         wissen = lies_wissen(einst, postfach)
         ordner = None
+        ziel_imap = None
         entwuerfe = 0
         for uid in uids:
             roh = mail_holen(imap, uid)
@@ -994,8 +1023,8 @@ def postfach_durchlaufen(postfach: Postfach, einst: Einstellungen, ki: KI, zusta
                 continue
             if entwurf is not None:
                 if ordner is None:
-                    ordner = finde_entwuerfe_ordner(imap, postfach)
-                typ, daten = imap.append(
+                    ziel_imap, ziel, ordner = entwurf_ablage_oeffnen(imap, postfach, einst)
+                typ, daten = ziel_imap.append(
                     imap_zitieren(ordner),
                     "(\\Draft \\Seen)",
                     imaplib.Time2Internaldate(time.time()),
@@ -1003,12 +1032,18 @@ def postfach_durchlaufen(postfach: Postfach, einst: Einstellungen, ki: KI, zusta
                 )
                 if typ != "OK":
                     raise RuntimeError(f"Entwurf konnte nicht gespeichert werden: {daten}")
-                info += f" → gespeichert im Ordner „{mutf7_dekodieren(ordner)}“"
+                wo = f"bei „{ziel.name}“ " if ziel is not postfach else ""
+                info += f" → gespeichert {wo}im Ordner „{mutf7_dekodieren(ordner)}“"
                 entwuerfe += 1
             LOG.info("[%s] %s", postfach.name, info)
             zustand.setze(postfach.name, uidvalidity, uid)
         return f"{len(uids)} neue E-Mail{'' if len(uids) == 1 else 's'}, {entwuerfe} {'Entwurf' if entwuerfe == 1 else 'Entwürfe'} erstellt"
     finally:
+        if ziel_imap is not None and ziel_imap is not imap:
+            try:
+                ziel_imap.logout()
+            except (imaplib.IMAP4.error, OSError):
+                pass
         try:
             imap.logout()
         except (imaplib.IMAP4.error, OSError):
@@ -1205,11 +1240,52 @@ def _original_suchen(imap: imaplib.IMAP4, entwurf: Message) -> tuple[Message | N
     return email.message_from_bytes(roh, policy=email.policy.default), uids[-1]
 
 
+def quellen_von(ziel: Postfach, einst: Einstellungen) -> list[Postfach]:
+    """Postfächer, die ihre Entwürfe in diesem Postfach ablegen (z. B. Strato-Postfach → Gmail)."""
+    return [p for p in einst.postfaecher if p.entwuerfe_postfach == ziel.name and p is not ziel]
+
+
+def _original_ueberall(imap: imaplib.IMAP4, postfach: Postfach, entwurf: Message, quellen: list[Postfach]):
+    """Sucht die Original-Mail erst im eigenen Posteingang, dann in den Quell-Postfächern.
+    Gibt (Mail, Rohdaten, Postfach) oder (None, None, None) zurück."""
+    original, ouid = _original_suchen(imap, entwurf)
+    if original is not None:
+        return original, _uid_holen(imap, ouid), postfach
+    for q in quellen:
+        try:
+            qi = verbinden(q)
+        except Exception:
+            continue
+        try:
+            original, ouid = _original_suchen(qi, entwurf)
+            if original is not None:
+                return original, _uid_holen(qi, ouid), q
+        finally:
+            _abmelden(qi)
+    return None, None, None
+
+
+def _als_beantwortet_markieren(postfaecher: list[Postfach], mid: str) -> None:
+    for q in postfaecher:
+        try:
+            qi = verbinden(q)
+        except Exception:
+            continue
+        try:
+            if qi.select("INBOX")[0] == "OK":
+                for ouid in _suche_message_id(qi, mid):
+                    qi.uid("STORE", str(ouid), "+FLAGS.SILENT", "(\\Answered)")
+        except (imaplib.IMAP4.error, OSError):
+            pass
+        finally:
+            _abmelden(qi)
+
+
 def anhang_namen(msg: Message) -> list[str]:
     return [t.get_filename() or "(ohne Namen)" for t in msg.walk() if t.get_content_disposition() == "attachment"]
 
 
-def entwurf_laden(postfach: Postfach, uid: int) -> dict:
+def entwurf_laden(postfach: Postfach, uid: int, quellen: list[Postfach] | None = None) -> dict:
     """Entwurf und (falls auffindbar) die Original-Mail lesen."""
     imap = verbinden(postfach)
     try:
@@ -1220,7 +1296,7 @@ def entwurf_laden(postfach: Postfach, uid: int) -> dict:
         if not roh:
             raise ValueError("Diesen Entwurf gibt es nicht mehr – vielleicht schon gesendet oder gelöscht.")
         entwurf = email.message_from_bytes(roh, policy=email.policy.default)
-        original, _ = _original_suchen(imap, entwurf)
+        original, _, _ = _original_ueberall(imap, postfach, entwurf, quellen or [])
         html_teil = any(t.get_content_type() == "text/html" for t in entwurf.walk())
         return {
             "entwurf": entwurf,
@@ -1317,13 +1393,12 @@ def neu_entwerfen(postfach: Postfach, uid: int, einst: Einstellungen, ki: KI, hi
         if not roh:
             raise ValueError("Diesen Entwurf gibt es nicht mehr.")
         entwurf = email.message_from_bytes(roh, policy=email.policy.default)
-        original, ouid = _original_suchen(imap, entwurf)
-        if original is None:
+        original, roh_original, quelle = _original_ueberall(imap, postfach, entwurf, quellen_von(postfach, einst))
+        if original is None or not roh_original:
             raise ValueError("Die ursprüngliche E-Mail wurde im Posteingang nicht gefunden – neu entwerfen ist nicht möglich.")
-        roh_original = _uid_holen(imap, ouid)
     finally:
         _abmelden(imap)
-    neu, info = bearbeite_mail(roh_original, postfach, einst, ki, lies_wissen(einst, postfach),
+    neu, info = bearbeite_mail(roh_original, quelle, einst, ki, lies_wissen(einst, quelle),
                                zusatz=hinweis.strip(), filter_aus=True)
     if neu is None:
         raise ValueError(f"Die KI hat keinen Entwurf geschrieben: {info}")
@@ -1331,7 +1406,8 @@ def neu_entwerfen(postfach: Postfach, uid: int, einst: Einstellungen, ki: KI, hi
     return neu.get_content()
 
 
-def entwurf_senden(postfach: Postfach, uid: int, an: str, betreff: str, text: str) -> str:
+def entwurf_senden(postfach: Postfach, uid: int, an: str, betreff: str, text: str,
+                   quellen: list[Postfach] | None = None) -> str:
     """Sendet die bearbeitete Fassung per SMTP, legt sie in „Gesendet“ ab, löscht den Entwurf und
     markiert die Original-Mail als beantwortet. Gibt eine Erfolgsmeldung zurück."""
     empfaenger = _empfaenger_pruefen(an)
@@ -1347,33 +1423,49 @@ def entwurf_senden(postfach: Postfach, uid: int, an: str, betreff: str, text: st
         _pruefe_bearbeitbar(alt)
         mail = _neue_fassung(alt, an, betreff, text, als_entwurf=False)
 
+        # Versand über das Postfach, zu dem die Absenderadresse gehört (z. B. Entwurf liegt bei
+        # Gmail, Absender ist info@… bei Strato → über Strato senden und dort in „Gesendet“ ablegen)
+        von = adresse_von(alt.get("From"))[1].lower()
+        versand = next((q for q in [*(quellen or []), postfach] if von in q.alle_adressen), postfach)
+
         # 1. senden
         kontext = ssl.create_default_context()
         try:
-            if postfach.smtp_port == 465:
-                smtp = smtplib.SMTP_SSL(postfach.smtp, postfach.smtp_port, context=kontext, timeout=60)
+            if versand.smtp_port == 465:
+                smtp = smtplib.SMTP_SSL(versand.smtp, versand.smtp_port, context=kontext, timeout=60)
             else:
-                smtp = smtplib.SMTP(postfach.smtp, postfach.smtp_port, timeout=60)
-                if postfach.verschluesselung != "keine":
+                smtp = smtplib.SMTP(versand.smtp, versand.smtp_port, timeout=60)
+                if versand.verschluesselung != "keine":
                     smtp.starttls(context=kontext)
             with smtp:
-                if postfach.verschluesselung != "keine" or smtp.has_extn("auth"):
-                    smtp.login(postfach.benutzer, postfach.passwort)
-                smtp.send_message(mail, from_addr=adresse_von(alt.get("From"))[1] or postfach.adresse, to_addrs=empfaenger)
+                if versand.verschluesselung != "keine" or smtp.has_extn("auth"):
+                    smtp.login(versand.benutzer, versand.passwort)
+                smtp.send_message(mail, from_addr=von or versand.adresse, to_addrs=empfaenger)
         except (smtplib.SMTPException, OSError) as e:
-            raise RuntimeError(f"Senden fehlgeschlagen (Postausgang {postfach.smtp}:{postfach.smtp_port}): {e}") from e
-        LOG.info("[%s] gesendet (Antwort-Zentrale): an %s – %s", postfach.name, ", ".join(empfaenger), betreff[:80])
+            raise RuntimeError(f"Senden fehlgeschlagen (Postausgang {versand.smtp}:{versand.smtp_port}): {e}") from e
+        LOG.info("[%s] gesendet (Antwort-Zentrale): an %s – %s", versand.name, ", ".join(empfaenger), betreff[:80])
         hinweise = []
 
-        # 2. Kopie in „Gesendet“ (Gmail legt sie selbst ab)
-        if "gmail" not in postfach.smtp and "googlemail" not in postfach.smtp:
-            gesendet = finde_gesendet_ordner(imap, postfach)
-            if gesendet:
-                typ, _ = imap.append(imap_zitieren(gesendet), "(\\Seen)", imaplib.Time2Internaldate(time.time()), mail.as_bytes())
-                if typ != "OK":
-                    hinweise.append("Kopie in „Gesendet“ konnte nicht abgelegt werden")
-            else:
-                hinweise.append("kein „Gesendet“-Ordner gefunden – keine Kopie abgelegt")
+        # 2. Kopie in „Gesendet“ des Versand-Postfachs (Gmail legt sie selbst ab)
+        if "gmail" not in versand.smtp and "googlemail" not in versand.smtp:
+            vi = imap if versand is postfach else None
+            try:
+                if vi is None:
+                    vi = verbinden(versand)
+                gesendet = finde_gesendet_ordner(vi, versand)
+                if gesendet:
+                    typ, _ = vi.append(imap_zitieren(gesendet), "(\\Seen)", imaplib.Time2Internaldate(time.time()), mail.as_bytes())
+                    if typ != "OK":
+                        hinweise.append("Kopie in „Gesendet“ konnte nicht abgelegt werden")
+                else:
+                    hinweise.append("kein „Gesendet“-Ordner gefunden – keine Kopie abgelegt")
+            except (imaplib.IMAP4.error, OSError, RuntimeError) as e:
+                hinweise.append(f"Kopie in „Gesendet“ fehlgeschlagen: {e}")
+            finally:
+                if vi is not None and vi is not imap:
+                    _abmelden(vi)
+            # Entwürfe-Ordner wieder auswählen (für das Löschen des Entwurfs)
+            imap.select(imap_zitieren(ordner))
 
         # 3. Entwurf löschen
         try:
@@ -1386,6 +1478,8 @@ def entwurf_senden(postfach: Postfach, uid: int, an: str, betreff: str, text: st
         if mid and imap.select("INBOX")[0] == "OK":
             for ouid in _suche_message_id(imap, mid):
                 imap.uid("STORE", str(ouid), "+FLAGS.SILENT", "(\\Answered)")
+        if mid and quellen:
+            _als_beantwortet_markieren(quellen, mid)
         for h in hinweise:
             LOG.warning("[%s] %s", postfach.name, h)
         return "Gesendet an " + ", ".join(empfaenger) + (" (Hinweis: " + "; ".join(hinweise) + ")" if hinweise else ".")
