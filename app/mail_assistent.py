@@ -111,6 +111,7 @@ class Einstellungen:
     max_zeichen_mail: int
     ki: dict
     postfaecher: list[Postfach]
+    sofort_pruefen: bool = True  # IMAP IDLE: neue Mails sofort bearbeiten
 
     @property
     def eigene_adressen(self) -> set[str]:
@@ -179,6 +180,7 @@ def lade_einstellungen(pfad: Path) -> Einstellungen:
         max_zeichen_mail=int(allg.get("max_zeichen_mail", 15000)),
         ki=ki,
         postfaecher=postfaecher,
+        sofort_pruefen=bool(allg.get("sofort_pruefen", True)),
     )
 
 
@@ -756,6 +758,173 @@ STATUS: dict = {
 }
 JETZT_PRUEFEN = threading.Event()
 LAUF_SPERRE = threading.Lock()
+_ANSTOSS_SPERRE = threading.Lock()
+_ANGESTOSSEN: set[str] = set()  # Postfächer mit neuer Mail laut IDLE; "*" = alle prüfen
+
+
+def pruefen_anstossen(name: str = "*") -> None:
+    """Sofortige Prüfung auslösen – für ein Postfach (IDLE) oder alle ("*", z. B. Knopf „Jetzt prüfen“)."""
+    with _ANSTOSS_SPERRE:
+        _ANGESTOSSEN.add(name)
+    JETZT_PRUEFEN.set()
+
+
+def anstoesse_holen() -> set[str]:
+    with _ANSTOSS_SPERRE:
+        namen = set(_ANGESTOSSEN)
+        _ANGESTOSSEN.clear()
+    return namen
+
+
+# ---------------------------------------------------------------------------
+# Sofort-Benachrichtigung (IMAP IDLE)
+# ---------------------------------------------------------------------------
+
+IDLE_ERNEUERN = 20 * 60  # IDLE spätestens alle 20 Minuten neu starten (Server trennen nach ~30 Min.)
+
+
+class IdleWaechter(threading.Thread):
+    """Hält eine Verbindung zum Posteingang offen und meldet neue Mails sofort (IMAP IDLE)."""
+
+    def __init__(self, postfach: Postfach):
+        super().__init__(name=f"idle-{postfach.name}", daemon=True)
+        self.postfach = postfach
+        self.stopp = threading.Event()
+        self.imap: imaplib.IMAP4 | None = None
+
+    def beenden(self) -> None:
+        self.stopp.set()
+        imap = self.imap
+        if imap is not None:
+            try:
+                # nur den Socket schließen: unterbricht das wartende Lesen sofort
+                # (imap.shutdown() würde auf die Lesesperre des anderen Threads warten)
+                imap.sock.shutdown(socket.SHUT_RDWR)
+            except (OSError, AttributeError):
+                pass
+
+    def run(self) -> None:
+        pause = 30
+        while not self.stopp.is_set():
+            try:
+                self._verbunden_warten()
+                pause = 30
+            except NichtUnterstuetzt:
+                LOG.info("[%s] Server unterstützt keine Sofort-Benachrichtigung – es bleibt beim Intervall.", self.postfach.name)
+                return
+            except Exception as e:  # Verbindung weg o. Ä.: später neu verbinden
+                if self.stopp.is_set():
+                    break
+                LOG.warning("[%s] Sofort-Benachrichtigung unterbrochen (%s) – neuer Versuch in %s s.",
+                            self.postfach.name, e or type(e).__name__, pause)
+                self.stopp.wait(pause)
+                pause = min(pause * 2, 600)
+            finally:
+                imap, self.imap = self.imap, None
+                if imap is not None:
+                    try:
+                        imap.logout()
+                    except Exception:
+                        pass
+
+    def _verbunden_warten(self) -> None:
+        imap = verbinden(self.postfach)
+        self.imap = imap
+        if "IDLE" not in imap.capabilities:
+            raise NichtUnterstuetzt()
+        typ, _ = imap.select("INBOX", readonly=True)
+        if typ != "OK":
+            raise RuntimeError("Posteingang kann nicht geöffnet werden")
+        LOG.info("[%s] Sofort-Benachrichtigung aktiv.", self.postfach.name)
+        while not self.stopp.is_set():
+            if self._idle_runde(imap):
+                time.sleep(2)  # kurz warten, falls mehrere Mails gleichzeitig ankommen
+                pruefen_anstossen(self.postfach.name)
+
+    def _idle_runde(self, imap: imaplib.IMAP4) -> bool:
+        """Eine IDLE-Runde. Gibt True zurück, wenn neue Mails gemeldet wurden.
+
+        Gelesen wird blockierend (ein Lese-Timeout würde die Verbindung unbrauchbar machen).
+        Beendet wird die Runde mit „DONE“: bei neuer Mail sofort, sonst per Zeitgeber nach
+        IDLE_ERNEUERN; beim Beenden des Wächters wird die Verbindung geschlossen."""
+        tag = imap._new_tag()
+        # Lese-Timeout nur als Notbremse für tote Verbindungen (Zeitgeber schickt vorher DONE)
+        imap.sock.settimeout(IDLE_ERNEUERN + 120)
+        imap.send(tag + b" IDLE\r\n")
+        done_sperre = threading.Lock()
+        done_gesendet = False
+
+        def done_senden():
+            nonlocal done_gesendet
+            with done_sperre:
+                if done_gesendet:
+                    return
+                done_gesendet = True
+            try:
+                imap.send(b"DONE\r\n")
+            except OSError:
+                pass
+
+        zeitgeber = threading.Timer(IDLE_ERNEUERN, done_senden)
+        zeitgeber.daemon = True
+        neu = False
+        bestaetigt = False
+        try:
+            while True:
+                zeile = imap.readline()
+                if not zeile:
+                    raise ConnectionError("Verbindung geschlossen")
+                if self.stopp.is_set():
+                    return False
+                gross = zeile.rstrip().upper()
+                if zeile.startswith(tag):
+                    if not bestaetigt:
+                        raise RuntimeError(f"IDLE abgelehnt: {zeile.decode(errors='replace').strip()}")
+                    if b" OK" not in gross:
+                        raise RuntimeError(zeile.decode(errors="replace").strip())
+                    return neu
+                if zeile.startswith(b"+") and not bestaetigt:
+                    bestaetigt = True
+                    zeitgeber.start()
+                    if neu:  # schon vor der Bestätigung gemeldet
+                        done_senden()
+                elif gross.startswith(b"* BYE"):
+                    raise ConnectionError("Server hat die Verbindung beendet")
+                elif zeile.startswith(b"*") and (gross.endswith(b"EXISTS") or gross.endswith(b"RECENT")):
+                    neu = True
+                    if bestaetigt:
+                        done_senden()
+        finally:
+            zeitgeber.cancel()
+
+
+class NichtUnterstuetzt(Exception):
+    pass
+
+
+_WAECHTER: dict[str, tuple[tuple, IdleWaechter]] = {}
+
+
+def waechter_abgleichen(einst: Einstellungen) -> None:
+    """Startet/stoppt die IDLE-Wächter passend zu den aktuellen Einstellungen."""
+    gewuenscht = {}
+    if einst.sofort_pruefen:
+        for p in einst.postfaecher:
+            if p.aktiv and p.passwort:
+                kennung = (p.server, p.port, p.verschluesselung, p.benutzer, p.passwort)
+                gewuenscht[p.name] = (kennung, p)
+    for name in list(_WAECHTER):
+        kennung, w = _WAECHTER[name]
+        if name not in gewuenscht or gewuenscht[name][0] != kennung or not w.is_alive():
+            if w.is_alive():
+                LOG.info("[%s] Sofort-Benachrichtigung beendet.", name)
+            w.beenden()
+            del _WAECHTER[name]
+    for name, (kennung, p) in gewuenscht.items():
+        if name not in _WAECHTER:
+            w = IdleWaechter(p)
+            w.start()
+            _WAECHTER[name] = (kennung, w)
 
 
 def jetzt_text() -> str:
@@ -824,13 +993,15 @@ def postfach_durchlaufen(postfach: Postfach, einst: Einstellungen, ki: KI, zusta
             pass
 
 
-def durchlauf(einst: Einstellungen, ki: KI, nur: str | None = None) -> None:
-    """Ein Durchlauf über alle aktiven Postfächer."""
+def durchlauf(einst: Einstellungen, ki: KI, nur: str | set[str] | None = None) -> None:
+    """Ein Durchlauf über alle aktiven Postfächer (oder nur die genannten)."""
+    if isinstance(nur, str):
+        nur = {nur}
     with LAUF_SPERRE:
         STATUS["laeuft"] = True
         try:
             zustand = Zustand(einst.ordner / "zustand.json")
-            aktive = [p for p in einst.postfaecher if p.aktiv and (not nur or p.name == nur)]
+            aktive = [p for p in einst.postfaecher if p.aktiv and (not nur or p.name in nur)]
             if not aktive:
                 LOG.warning("Kein aktives Postfach eingetragen.")
             for p in aktive:
@@ -1069,6 +1240,7 @@ def main() -> int:
         except Exception:
             LOG.exception("Weboberfläche konnte nicht gestartet werden.")
 
+    naechster_voll = 0.0  # Zeitpunkt der nächsten regulären Prüfung aller Postfächer
     while True:
         try:
             einst = lade_einstellungen(pfad)  # bei jedem Durchlauf neu: Änderungen wirken sofort
@@ -1099,12 +1271,19 @@ def main() -> int:
                 probe_drucken(probe_ergebnisse(p, einst, ki, args.probe))
             return 0
 
-        durchlauf(einst, ki, args.postfach)
         if args.einmal:
+            durchlauf(einst, ki, args.postfach)
             return 0
-        warten = max(1, einst.intervall_minuten) * 60
-        STATUS["naechster_lauf"] = time.strftime("%d.%m.%Y %H:%M:%S", time.localtime(time.time() + warten))
-        JETZT_PRUEFEN.wait(warten)
+        waechter_abgleichen(einst)
+        angestossen = anstoesse_holen()
+        faellig = time.time() >= naechster_voll
+        if faellig or "*" in angestossen or args.postfach:
+            durchlauf(einst, ki, args.postfach)
+            naechster_voll = time.time() + max(1, einst.intervall_minuten) * 60
+        elif angestossen:
+            durchlauf(einst, ki, angestossen)  # nur Postfächer mit neuer Mail (IDLE)
+        STATUS["naechster_lauf"] = time.strftime("%d.%m.%Y %H:%M:%S", time.localtime(naechster_voll))
+        JETZT_PRUEFEN.wait(max(1.0, naechster_voll - time.time()))
         JETZT_PRUEFEN.clear()
 
 

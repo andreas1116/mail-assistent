@@ -45,7 +45,7 @@ Weboberfläche öffnen: **http://SERVER-IP:8085** und mit Web-Benutzer und Web-P
    Bei Gmail ist ein *App-Passwort* nötig.
 3. **Wissen:** Angaben zum Betrieb, Preise, Versand, Anrede, Signatur und 2–3 Beispielantworten eintragen.
 4. **Probelauf:** die letzten E-Mails testweise beantworten lassen. Dabei wird nichts gespeichert.
-5. Fertig. Neue E-Mails werden alle 10 Minuten geprüft, oder sofort mit **„Jetzt prüfen“**.
+5. Fertig. Neue E-Mails werden **sofort** bearbeitet (IMAP IDLE: der Mail-Server meldet jede neue Mail, der Entwurf liegt meist nach wenigen Sekunden vor). Zusätzlich wird alle 10 Minuten geprüft, als Sicherheitsnetz, oder per Knopf **„Jetzt prüfen“**. Abschaltbar unter „KI & Allgemein“.
 
 ## Einstellungen des Containers
 

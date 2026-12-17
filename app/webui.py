@@ -146,7 +146,9 @@ class Konfig:
             tmp.replace(self.pfad)
         ma.LOG.info("Einstellungen über die Weboberfläche gespeichert.")
         if ma.STATUS.get("einstellungsfehler"):
-            ma.JETZT_PRUEFEN.set()  # nach behobenem Fehler nicht 5 Minuten warten
+            ma.pruefen_anstossen()  # nach behobenem Fehler nicht 5 Minuten warten
+        else:
+            ma.JETZT_PRUEFEN.set()  # Hauptschleife aufwecken: Sofort-Benachrichtigung neu abgleichen
 
     def speichern(self, roh: dict) -> None:
         self.text_speichern(toml_schreiben(roh))
@@ -581,7 +583,7 @@ class Handler(BaseHTTPRequestHandler):
         self.senden(seite("Übersicht", karte1 + karte2 + karte3, "/", meldung or fehler, ok and not fehler))
 
     def a_jetzt(self, f):
-        ma.JETZT_PRUEFEN.set()
+        ma.pruefen_anstossen()
         self.uebersicht("Prüfung gestartet. Ergebnis erscheint in wenigen Sekunden – Seite neu laden.")
 
     # --- Protokoll ------------------------------------------------------
@@ -818,7 +820,8 @@ class Handler(BaseHTTPRequestHandler):
 <div><label>Prüfen alle … Minuten</label><input type="number" name="intervall_minuten" min="1" value="{e(allg.get('intervall_minuten', 10))}"></div>
 <div><label>Absendername</label><input type="text" name="absender_name" value="{e(allg.get('absender_name', ''))}"></div>
 <div><label>Max. Zeichen pro E-Mail</label><input type="number" name="max_zeichen_mail" min="1000" value="{e(allg.get('max_zeichen_mail', 15000))}"></div>
-</div>"""
+</div>
+<label class="zeile"><input type="checkbox" name="sofort_pruefen" {'checked' if allg.get('sofort_pruefen', True) else ''}> Neue E-Mails sofort bearbeiten (IMAP IDLE) – das Intervall gilt dann nur noch als Sicherheitsnetz</label>"""
         inhalt += f'<div class="karte"><h2>Allgemein</h2>{formular("/allgemein", felder, "Speichern")}</div>'
         inhalt += f'<div class="karte"><h2>Für Fortgeschrittene</h2>{self.datei_link()}</div>'
         self.senden(seite("KI & Allgemein", inhalt, "/einstellungen", meldung or fehler, ok and not fehler))
@@ -905,9 +908,10 @@ class Handler(BaseHTTPRequestHandler):
         allg["intervall_minuten"] = max(1, int(f.get("intervall_minuten") or 10))
         allg["absender_name"] = f.get("absender_name", "").strip()
         allg["max_zeichen_mail"] = max(1000, int(f.get("max_zeichen_mail") or 15000))
+        allg["sofort_pruefen"] = bool(f.get("sofort_pruefen"))
         allg.setdefault("wissen_datei", "wissen.txt")
         self.konfig.speichern(roh)
-        self.einstellungen("Gespeichert. Gilt ab dem nächsten Durchlauf.")
+        self.einstellungen("Gespeichert.")
 
     # --- Datei direkt bearbeiten ----------------------------------------
 
