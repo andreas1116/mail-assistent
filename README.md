@@ -70,3 +70,7 @@ vertrauenswürdige Benutzer freigeben.
 ## Aktualisieren
 
 Unraid → Docker → bei *mail-assistent* auf **„Update“** klicken. Einstellungen und Wissensdatei bleiben erhalten.
+
+## Lizenz
+
+[MIT](LICENSE) – frei nutzbar, veränderbar und weitergebbar, auch kommerziell. Ohne Gewähr.
