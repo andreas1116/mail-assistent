@@ -1008,6 +1008,7 @@ def postfach_durchlaufen(postfach: Postfach, einst: Einstellungen, ki: KI, zusta
     """Bearbeitet neue E-Mails eines Postfachs. Gibt eine kurze Zusammenfassung zurück."""
     LOG.info("[%s] prüfe %s", postfach.name, postfach.adresse)
     imap = verbinden(postfach)
+    ziel_imap = None  # Verbindung zum Ablage-Postfach (nur falls Entwürfe woanders abgelegt werden)
     try:
         uidvalidity, uidnext = posteingang_oeffnen(imap)
         stand = zustand.hole(postfach.name)
@@ -1022,7 +1023,6 @@ def postfach_durchlaufen(postfach: Postfach, einst: Einstellungen, ki: KI, zusta
             return "keine neuen E-Mails"
         wissen = lies_wissen(einst, postfach)
         ordner = None
-        ziel_imap = None
         entwuerfe = 0
         for uid in uids:
             roh = mail_holen(imap, uid)
