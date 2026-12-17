@@ -127,6 +127,7 @@ class Einstellungen:
     ki: dict
     postfaecher: list[Postfach]
     sofort_pruefen: bool = True  # IMAP IDLE: neue Mails sofort bearbeiten
+    test_absender: list[str] = field(default_factory=list)  # Adressen, deren Mails immer einen Entwurf bekommen
 
     @property
     def eigene_adressen(self) -> set[str]:
@@ -200,6 +201,7 @@ def lade_einstellungen(pfad: Path) -> Einstellungen:
         ki=ki,
         postfaecher=postfaecher,
         sofort_pruefen=bool(allg.get("sofort_pruefen", True)),
+        test_absender=[str(a).strip().lower() for a in allg.get("test_absender", []) if str(a).strip()],
     )
 
 
@@ -539,9 +541,18 @@ Regeln:
 </wissensdatei>"""
 
 
-def nutzer_nachricht(msg: Message, text: str, an_adresse: str, max_zeichen: int, zusatz: str = "") -> str:
+def nutzer_nachricht(msg: Message, text: str, an_adresse: str, max_zeichen: int, zusatz: str = "",
+                     test: bool = False) -> str:
     name, absender = adresse_von(msg.get("From"))
-    hinweise = []
+    hinweise = [
+        "Das Programm hat den Absender bereits geprüft: Es ist KEINE eigene Adresse des Betriebs. "
+        "Überspringe die E-Mail also nicht wegen des Absenders oder seines Namens."
+    ]
+    if test:
+        hinweise.append(
+            "Dies ist eine Test-Mail des Inhabers. Behandle sie genau wie eine echte Kundenanfrage und schreibe "
+            "unbedingt einen Antwortentwurf – KEINE_ANTWORT ist hier nicht erlaubt."
+        )
     if ist_kleinanzeigen(absender):
         hinweise.append("Die Anfrage kommt über Kleinanzeigen → mit „Du“ antworten.")
     else:
@@ -756,7 +767,14 @@ def bearbeite_mail(roh: bytes, postfach: Postfach, einst: Einstellungen, ki: KI,
     text = mail_text(msg)
     an_adresse = antwort_adresse(msg, postfach)
     system = SYSTEM_VORLAGE.format(wissen=wissen or "(keine Wissensdatei vorhanden)")
-    antwort = ki.schreibe(system, nutzer_nachricht(msg, text, an_adresse, einst.max_zeichen_mail, zusatz))
+    test = absender.lower() in einst.test_absender
+    antwort = ki.schreibe(system, nutzer_nachricht(msg, text, an_adresse, einst.max_zeichen_mail, zusatz, test))
+    if test and keine_antwort_grund(antwort):
+        # Test-Absender: die KI hat trotzdem abgelehnt → ein zweites Mal mit Nachdruck fragen
+        LOG.info("  Test-Absender: KI wollte nicht antworten (%s) – zweiter Versuch.", keine_antwort_grund(antwort)[:80])
+        antwort = ki.schreibe(system, nutzer_nachricht(
+            msg, text, an_adresse, einst.max_zeichen_mail,
+            (zusatz + " " if zusatz else "") + "Schreibe auf jeden Fall einen normalen Antwortentwurf an diesen Kunden.", test))
     if details is not None:
         details["text"] = text
         details["antwort"] = antwort

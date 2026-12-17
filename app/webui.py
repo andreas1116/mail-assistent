@@ -939,6 +939,7 @@ class Handler(BaseHTTPRequestHandler):
 <div><label>Prüfen alle … Minuten</label><input type="number" name="intervall_minuten" min="1" value="{e(allg.get('intervall_minuten', 10))}"></div>
 <div><label>Absendername</label><input type="text" name="absender_name" value="{e(allg.get('absender_name', ''))}"></div>
 <div><label>Max. Zeichen pro E-Mail</label><input type="number" name="max_zeichen_mail" min="1000" value="{e(allg.get('max_zeichen_mail', 15000))}"></div>
+<div><label>Test-Absender (mit Komma getrennt)</label><input type="text" name="test_absender" value="{e(', '.join(allg.get('test_absender', [])))}" placeholder="z. B. ihre.privatadresse@gmail.com"><div class="hinweis">Mails von diesen Adressen bekommen immer einen Entwurf – zum Ausprobieren.</div></div>
 </div>
 <label class="zeile"><input type="checkbox" name="sofort_pruefen" {'checked' if allg.get('sofort_pruefen', True) else ''}> Neue E-Mails sofort bearbeiten (IMAP IDLE) – das Intervall gilt dann nur noch als Sicherheitsnetz</label>"""
         inhalt += f'<div class="karte"><h2>Allgemein</h2>{formular("/allgemein", felder, "Speichern")}</div>'
@@ -1027,6 +1028,11 @@ class Handler(BaseHTTPRequestHandler):
         allg["intervall_minuten"] = max(1, int(f.get("intervall_minuten") or 10))
         allg["absender_name"] = f.get("absender_name", "").strip()
         allg["max_zeichen_mail"] = max(1000, int(f.get("max_zeichen_mail") or 15000))
+        test = [a.strip() for a in f.get("test_absender", "").split(",") if a.strip()]
+        if test:
+            allg["test_absender"] = test
+        else:
+            allg.pop("test_absender", None)
         allg["sofort_pruefen"] = bool(f.get("sofort_pruefen"))
         allg.setdefault("wissen_datei", "wissen.txt")
         self.konfig.speichern(roh)
