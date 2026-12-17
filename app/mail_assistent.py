@@ -406,7 +406,8 @@ def mail_holen(imap: imaplib.IMAP4, uid: int) -> bytes | None:
 
 
 class _HtmlZuText(HTMLParser):
-    BLOCK = {"p", "div", "br", "tr", "li", "h1", "h2", "h3", "h4", "table", "blockquote"}
+    BLOCK = {"p", "div", "br", "tr", "li", "h1", "h2", "h3", "h4", "h5", "h6", "table", "blockquote", "td", "th",
+             "ul", "ol", "hr", "pre", "section", "article", "header", "footer", "center", "dt", "dd", "form"}
 
     def __init__(self):
         super().__init__(convert_charrefs=True)
@@ -434,8 +435,10 @@ def html_zu_text(roh: str) -> str:
     p = _HtmlZuText()
     p.feed(roh)
     text = html.unescape("".join(p.teile))
+    text = text.replace("\xa0", " ")
     text = re.sub(r"[ \t\r\f\v]+", " ", text)
-    return re.sub(r"\n\s*\n\s*\n+", "\n\n", text).strip()
+    text = "\n".join(z.strip() for z in text.split("\n"))
+    return re.sub(r"\n{3,}", "\n\n", text).strip()
 
 
 def _inhalt(teil: Message) -> str:
@@ -721,6 +724,59 @@ def zitat(msg: Message, text: str) -> str:
     return f"{wann}schrieb {wer}:\n{zeilen}" if wann else f"{wer} schrieb:\n{zeilen}"
 
 
+ZITAT_MARKE = "<!--mail-assistent-zitat-->"
+
+
+def _html_innen(roh: str) -> str:
+    """Inhalt des <body> einer HTML-Mail, ohne Skripte, Kopf und Formulare."""
+    m = re.search(r"(?is)<body[^>]*>(.*)</body>", roh)
+    innen = m.group(1) if m else roh
+    innen = re.sub(r"(?is)<(script|head|iframe|object|embed)\b.*?</\1\s*>", "", innen)
+    innen = re.sub(r"(?is)</?(html|body|form)\b[^>]*>", "", innen)
+    innen = re.sub(r"(?i)\son\w+\s*=\s*(\"[^\"]*\"|'[^']*'|[^\s>]+)", "", innen)  # onclick=… usw.
+    return innen
+
+
+def _text_als_html(text: str) -> str:
+    absaetze = re.split(r"\n\s*\n", text.strip())
+    return "".join(f"<p>{html.escape(a).replace(chr(10), '<br>')}</p>" for a in absaetze if a.strip())
+
+
+def _zitat_html(msg: Message, original_text: str) -> tuple[str, list[Message]]:
+    """HTML-Zitat der Original-Mail (mit Formatierung) und die eingebetteten Bilder dazu."""
+    kopf = zitat(msg, "").splitlines()[0]
+    teil = msg.get_body(preferencelist=("html",))
+    bilder: list[Message] = []
+    if teil is not None:
+        innen = _html_innen(_inhalt(teil))
+        for t in msg.walk():
+            if t.get("Content-ID") and t.get_content_maintype() == "image":
+                bilder.append(t)
+    else:
+        innen = "<pre style=\"white-space:pre-wrap;font-family:inherit\">" + html.escape(original_text) + "</pre>"
+    zitat_html = (
+        f'{ZITAT_MARKE}<div class="moz-cite-prefix">{html.escape(kopf)}</div>'
+        '<blockquote type="cite" style="margin:0 0 0 .8ex;border-left:2px solid #ccc;padding-left:1ex">'
+        f"{innen}</blockquote>"
+    )
+    return zitat_html, bilder
+
+
+def _html_setzen(mail: EmailMessage, antwort: str, zitat_html: str, bilder: list[Message]) -> None:
+    """Fügt die HTML-Fassung (Antwort + formatiertes Zitat) und eingebettete Bilder hinzu."""
+    mail.add_alternative(
+        f'<!DOCTYPE html><html><head><meta charset="utf-8"></head><body><div>{_text_als_html(antwort)}</div><br>'
+        f"{zitat_html}</body></html>",
+        subtype="html",
+    )
+    if bilder:
+        html_teil = mail.get_body(preferencelist=("html",))
+        for b in bilder:
+            daten = b.get_payload(decode=True) or b""
+            html_teil.add_related(daten, b.get_content_maintype(), b.get_content_subtype(),
+                                  cid=str(b.get("Content-ID")), filename=b.get_filename())
+
+
 def entwurf_bauen(msg: Message, antwort: str, original_text: str, von: str, absender_name: str) -> EmailMessage:
     entwurf = EmailMessage(policy=email.policy.SMTP)
     entwurf["From"] = email.utils.formataddr((absender_name, von)) if absender_name else von
@@ -736,6 +792,11 @@ def entwurf_bauen(msg: Message, antwort: str, original_text: str, von: str, abse
         entwurf["References"] = f"{refs} {mid}".strip()
     entwurf["X-Mail-Assistent"] = "Entwurf"  # Kennzeichen für die Entwürfe-Anzeige der Weboberfläche
     entwurf.set_content(antwort.rstrip() + "\n\n\n" + zitat(msg, original_text) + "\n")
+    try:
+        zitat_html, bilder = _zitat_html(msg, original_text)
+        _html_setzen(entwurf, antwort, zitat_html, bilder)
+    except Exception:  # HTML ist nur Zugabe – notfalls bleibt der reine Text
+        LOG.warning("HTML-Fassung des Entwurfs konnte nicht erstellt werden – nur Text.", exc_info=True)
     return entwurf
 
 
@@ -1300,7 +1361,8 @@ def _als_beantwortet_markieren(postfaecher: list[Postfach], mid: str) -> None:
 
 
 def anhang_namen(msg: Message) -> list[str]:
-    return [t.get_filename() or "(ohne Namen)" for t in msg.walk() if t.get_content_disposition() == "attachment"]
+    return [t.get_filename() or "(ohne Namen)" for t in msg.walk()
+            if t.get_content_disposition() == "attachment" and not t.get("Content-ID")]
 
 
 def entwurf_laden(postfach: Postfach, uid: int, quellen: list[Postfach] | None = None) -> dict:
@@ -1323,7 +1385,7 @@ def entwurf_laden(postfach: Postfach, uid: int, quellen: list[Postfach] | None =
             "text": mail_text(entwurf),
             "vom_assistenten": bool(entwurf.get("X-Mail-Assistent")),
             "anhaenge": anhang_namen(entwurf),
-            "html": html_teil,
+            "html": html_teil and ZITAT_MARKE not in str(_inhalt(entwurf.get_body(preferencelist=("html",)))),
             "original": original,
             "original_text": mail_text(original) if original is not None else "",
             "original_anhaenge": anhang_namen(original) if original is not None else [],
@@ -1345,7 +1407,20 @@ def _neue_fassung(alt: Message, an: str, betreff: str, text: str, als_entwurf: b
             neu[kopf] = " ".join(str(alt.get(kopf)).split())
     if als_entwurf and alt.get("X-Mail-Assistent"):
         neu["X-Mail-Assistent"] = "Entwurf"
-    neu.set_content(text.replace("\r\n", "\n").rstrip() + "\n")
+    text = text.replace("\r\n", "\n").rstrip() + "\n"
+    neu.set_content(text)
+    # Eigener Entwurf mit formatiertem Zitat: Antwort neu setzen, Zitat (mit Bildern) übernehmen
+    alt_html = alt.get_body(preferencelist=("html",))
+    if alt_html is not None:
+        roh = _inhalt(alt_html)
+        pos = roh.find(ZITAT_MARKE)
+        if pos >= 0:
+            ende = roh.rfind("</body>")
+            zitat_html = roh[pos:ende if ende > pos else len(roh)]
+            m = re.search(r"\n[^\n]*schrieb [^\n]*:\n>", "\n" + text)
+            antwort = text[: m.start()] if m else text
+            bilder = [t for t in alt.walk() if t.get("Content-ID") and t.get_content_maintype() == "image"]
+            _html_setzen(neu, antwort, zitat_html, bilder)
     return neu
 
 
