@@ -1182,7 +1182,7 @@ def probe_ergebnisse(postfach: Postfach, einst: Einstellungen, ki: KI, anzahl: i
                     "von": str(entwurf["From"]),
                     "an": str(entwurf["To"]),
                     "betreff": str(entwurf["Subject"]),
-                    "inhalt": entwurf.get_content(),
+                    "inhalt": mail_text(entwurf),
                 }
             ergebnisse.append(erg)
     finally:
@@ -1496,7 +1496,7 @@ def neu_entwerfen(postfach: Postfach, uid: int, einst: Einstellungen, ki: KI, hi
     if neu is None:
         raise ValueError(f"Die KI hat keinen Entwurf geschrieben: {info}")
     LOG.info("[%s] Entwurf neu geschrieben (Antwort-Zentrale): %s", postfach.name, str(entwurf.get("Subject", ""))[:80])
-    return neu.get_content()
+    return mail_text(neu)
 
 
 def entwurf_senden(postfach: Postfach, uid: int, an: str, betreff: str, text: str,
