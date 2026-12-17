@@ -22,7 +22,8 @@
   <Requires/>
   <Config Name="Weboberfläche (Port)" Target="8085" Default="8085" Mode="tcp" Description="Port der Weboberfläche. Nur im Heimnetz verwenden, nicht im Router freigeben." Type="Port" Display="always" Required="true" Mask="false">8085</Config>
   <Config Name="Daten" Target="/config" Default="/mnt/user/appdata/mail-assistent" Mode="rw" Description="Einstellungen, Wissensdatei und Protokoll" Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/mail-assistent</Config>
-  <Config Name="Web-Passwort" Target="WEB_PASSWORT" Default="" Mode="" Description="Passwort für die Weboberfläche (Benutzername beliebig). Ohne Passwort bleibt die Weboberfläche aus." Type="Variable" Display="always" Required="true" Mask="true"/>
+  <Config Name="Web-Benutzer" Target="WEB_BENUTZER" Default="admin" Mode="" Description="Benutzername für die Anmeldung an der Weboberfläche." Type="Variable" Display="always" Required="true" Mask="false">admin</Config>
+  <Config Name="Web-Passwort" Target="WEB_PASSWORT" Default="" Mode="" Description="Passwort für die Weboberfläche (für Zugriff aus dem Internet mindestens 12 Zeichen). Ohne Passwort bleibt die Weboberfläche aus." Type="Variable" Display="always" Required="true" Mask="true"/>
   <Config Name="Zeitzone" Target="TZ" Default="Europe/Berlin" Mode="" Description="Zeitzone für Protokoll und Datumsangaben" Type="Variable" Display="advanced" Required="false" Mask="false">Europe/Berlin</Config>
   <Config Name="PUID" Target="PUID" Default="99" Mode="" Description="Benutzer-ID für die Dateien (Unraid-Standard 99 = nobody)" Type="Variable" Display="advanced" Required="false" Mask="false">99</Config>
   <Config Name="PGID" Target="PGID" Default="100" Mode="" Description="Gruppen-ID für die Dateien (Unraid-Standard 100 = users)" Type="Variable" Display="advanced" Required="false" Mask="false">100</Config>

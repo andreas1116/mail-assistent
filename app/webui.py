@@ -2,12 +2,14 @@
 Weboberfläche für den Mail-Assistenten.
 
 Läuft im selben Container wie das Hauptprogramm (eigener Thread) und nutzt nur die
-Python-Standardbibliothek. Zugang per Passwort (Variable WEB_PASSWORT), nur fürs Heimnetz.
+Python-Standardbibliothek. Anmeldung mit Benutzername (WEB_BENUTZER, Standard „admin“)
+und Passwort (WEB_PASSWORT); Sperre nach mehreren Fehlversuchen.
 """
 
 from __future__ import annotations
 
-import base64
+import hashlib
+import ipaddress
 import hmac
 import html
 import json
@@ -19,13 +21,49 @@ import time
 import tomllib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, urlparse
 
 import mail_assistent as ma
 
 CSRF = secrets.token_urlsafe(32)
 LOGO = Path(__file__).resolve().parent / "logo.png"
 MAX_FORMULAR = 3_000_000
+
+# --- Anmeldung -----------------------------------------------------------------
+COOKIE = "ma_sitzung"
+LEERLAUF = 2 * 3600  # Abmeldung nach 2 Stunden ohne Nutzung
+DAUERHAFT = 30 * 86400  # „Angemeldet bleiben“
+SPERR_FENSTER = 15 * 60
+MAX_FEHLER_IP = 5  # Fehlversuche je Gerät innerhalb von 15 Minuten
+MAX_FEHLER_GESAMT = 20  # Fehlversuche insgesamt innerhalb von 15 Minuten
+SITZUNGEN: dict[str, dict] = {}
+FEHLVERSUCHE: dict[str, list[float]] = {}
+ANMELDE_SPERRE = threading.Lock()
+
+
+def _gleich(a: str, b: str) -> bool:
+    return hmac.compare_digest(hashlib.sha256(a.encode()).digest(), hashlib.sha256(b.encode()).digest())
+
+
+def _fehler_aufraeumen(jetzt: float) -> None:
+    for ip in list(FEHLVERSUCHE):
+        FEHLVERSUCHE[ip] = [t for t in FEHLVERSUCHE[ip] if jetzt - t < SPERR_FENSTER]
+        if not FEHLVERSUCHE[ip]:
+            del FEHLVERSUCHE[ip]
+
+
+def gesperrt_bis(ip: str) -> float:
+    """Zeitpunkt, bis zu dem Anmeldungen von dieser Adresse gesperrt sind (0 = frei)."""
+    jetzt = time.time()
+    with ANMELDE_SPERRE:
+        _fehler_aufraeumen(jetzt)
+        eigene = FEHLVERSUCHE.get(ip, [])
+        if len(eigene) >= MAX_FEHLER_IP:
+            return eigene[-MAX_FEHLER_IP] + SPERR_FENSTER
+        alle = sorted(t for liste in FEHLVERSUCHE.values() for t in liste)
+        if len(alle) >= MAX_FEHLER_GESAMT:
+            return alle[-MAX_FEHLER_GESAMT] + SPERR_FENSTER
+    return 0.0
 
 ANBIETER = ["anthropic", "openai", "gemini", "mistral", "ollama"]
 MODELL_VORSCHLAEGE = {
@@ -125,7 +163,8 @@ CSS = """
 *{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:#f6f4ef;color:#2b2b2b}
 header{background:#3d2e12;color:#fff;padding:.7rem 1rem;display:flex;flex-wrap:wrap;gap:.3rem 1rem;align-items:center}
 header b{font-size:1.1rem;margin-right:1rem}header a{color:#f5d27a;text-decoration:none;padding:.2rem .4rem;border-radius:4px}
-header a.akt{background:#5c4519;color:#fff}main{max-width:980px;margin:0 auto;padding:1rem}
+header a.akt{background:#5c4519;color:#fff}header a.abmelden{margin-left:auto;color:#ddd}
+.login{max-width:380px;margin:2rem auto}.klein{font-size:.85rem;color:#666}main{max-width:980px;margin:0 auto;padding:1rem}
 .karte{background:#fff;border-radius:8px;padding:1rem 1.2rem;margin:0 0 1rem;box-shadow:0 1px 3px rgba(0,0,0,.08)}
 h1{font-size:1.4rem;margin:.2rem 0 1rem}h2{font-size:1.1rem;margin:0 0 .7rem}
 table{border-collapse:collapse;width:100%}td,th{padding:.4rem .5rem;border-bottom:1px solid #eee;text-align:left;vertical-align:top}
@@ -152,10 +191,10 @@ MENUE = [
 ]
 
 
-def seite(titel: str, inhalt: str, aktiv: str = "", meldung: str = "", ok: bool = True) -> bytes:
+def seite(titel: str, inhalt: str, aktiv: str = "", meldung: str = "", ok: bool = True, mit_menue: bool = True) -> bytes:
     menue = "".join(
         f'<a href="{u}" class="{"akt" if u == aktiv else ""}">{n}</a>' for u, n in MENUE
-    )
+    ) + '<a href="/abmelden" class="abmelden">Abmelden</a>' if mit_menue else ""
     m = f'<div class="meldung {"ok" if ok else "fehler"}">{e(meldung)}</div>' if meldung else ""
     return (
         f'<!DOCTYPE html><html lang="de"><head><meta charset="utf-8">'
@@ -208,6 +247,7 @@ def log_html(zeilen: list[str]) -> str:
 class Handler(BaseHTTPRequestHandler):
     server_version = "MailAssistent"
     konfig: Konfig
+    benutzer: str
     passwort: str
 
     # --- Grundfunktionen ------------------------------------------------
@@ -215,22 +255,117 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):  # keine Zugriffsprotokolle
         pass
 
+    def client_ip(self) -> str:
+        """Adresse des Geräts; hinter einem Proxy im Heimnetz (z. B. NGINX) aus X-Forwarded-For."""
+        ip = self.client_address[0]
+        try:
+            privat = ipaddress.ip_address(ip).is_private or ipaddress.ip_address(ip).is_loopback
+        except ValueError:
+            privat = False
+        weitergeleitet = self.headers.get("X-Forwarded-For", "")
+        if privat and weitergeleitet:
+            ip = weitergeleitet.split(",")[-1].strip() or ip
+        return ip
+
+    def ueber_https(self) -> bool:
+        return self.headers.get("X-Forwarded-Proto", "").lower() == "https"
+
+    def sitzung(self) -> str | None:
+        """Gültige Sitzung aus dem Cookie, sonst None."""
+        for teil in self.headers.get("Cookie", "").split(";"):
+            name, _, wert = teil.strip().partition("=")
+            if name != COOKIE or not wert:
+                continue
+            jetzt = time.time()
+            with ANMELDE_SPERRE:
+                s = SITZUNGEN.get(wert)
+                if s and jetzt < s["ablauf"] and (s["dauerhaft"] or jetzt - s["zuletzt"] < LEERLAUF):
+                    s["zuletzt"] = jetzt
+                    return wert
+                SITZUNGEN.pop(wert, None)
+        return None
+
     def angemeldet(self) -> bool:
-        kopf = self.headers.get("Authorization", "")
-        if kopf.startswith("Basic "):
-            try:
-                _, _, pw = base64.b64decode(kopf[6:]).decode("utf-8").partition(":")
-                if hmac.compare_digest(pw.encode(), self.passwort.encode()):
-                    return True
-            except (ValueError, UnicodeError):
-                pass
-        time.sleep(1)  # bremst Passwort-Raten
-        self.send_response(401)
-        self.send_header("WWW-Authenticate", 'Basic realm="Mail-Assistent", charset="UTF-8"')
-        self.send_header("Content-Type", "text/plain; charset=utf-8")
-        self.end_headers()
-        self.wfile.write("Bitte anmelden (Benutzername beliebig, Passwort = WEB_PASSWORT).".encode())
+        if self.sitzung():
+            return True
+        pfad = urlparse(self.path).path
+        if self.command == "GET" and pfad not in ("/", ""):
+            self.weiter("/login?weiter=" + quote(self.path, safe=""))
+        else:
+            self.weiter("/login")
         return False
+
+    def cookie_setzen(self, wert: str, max_alter: int | None) -> str:
+        teile = [f"{COOKIE}={wert}", "Path=/", "HttpOnly", "SameSite=Strict"]
+        if max_alter is not None:
+            teile.append(f"Max-Age={max_alter}")
+        if self.ueber_https():
+            teile.append("Secure")
+        return "; ".join(teile)
+
+    def login_seite(self, meldung: str = "", weiter: str = "/", status: int = 200) -> None:
+        inhalt = f"""<div class="karte login"><form method="post" action="/login">
+<input type="hidden" name="weiter" value="{e(weiter)}">
+<label>Benutzername</label><input type="text" name="benutzer" autocomplete="username" autocapitalize="none" required autofocus>
+<label>Passwort</label>{pw_feld("passwort", "", "")}
+<label class="zeile"><input type="checkbox" name="bleiben"> Angemeldet bleiben (30 Tage)</label>
+<button type="submit">Anmelden</button></form>
+<p class="klein">Zugangsdaten vergessen? Sie stehen in Unraid beim Container unter „Bearbeiten“
+(Web-Benutzer und Web-Passwort).</p></div>"""
+        self.senden(seite("Anmelden", inhalt, meldung=meldung, ok=False, mit_menue=False), status)
+
+    def a_login(self) -> None:
+        laenge = int(self.headers.get("Content-Length", "0"))
+        if laenge > 10_000:
+            self.senden(seite("Fehler", "Daten zu groß.", mit_menue=False), 413)
+            return
+        daten = parse_qs(self.rfile.read(laenge).decode("utf-8", "replace"), keep_blank_values=True)
+        f = {k: v[-1] for k, v in daten.items()}
+        weiter = f.get("weiter", "/")
+        if not weiter.startswith("/") or weiter.startswith("//") or "\\" in weiter:
+            weiter = "/"
+        ip = self.client_ip()
+        bis = gesperrt_bis(ip)
+        if bis:
+            minuten = max(1, int((bis - time.time()) / 60) + 1)
+            ma.LOG.warning("Weboberfläche: Anmeldung von %s gesperrt (zu viele Fehlversuche).", ip)
+            self.login_seite(f"Zu viele Fehlversuche – Anmeldung für ca. {minuten} Minuten gesperrt.", weiter, 429)
+            return
+        if _gleich(f.get("benutzer", "").strip(), self.benutzer) and _gleich(f.get("passwort", ""), self.passwort):
+            token = secrets.token_urlsafe(32)
+            dauerhaft = bool(f.get("bleiben"))
+            jetzt = time.time()
+            with ANMELDE_SPERRE:
+                FEHLVERSUCHE.pop(ip, None)
+                for t in [t for t, s in SITZUNGEN.items() if jetzt >= s["ablauf"]]:
+                    del SITZUNGEN[t]
+                SITZUNGEN[token] = {
+                    "ablauf": jetzt + (DAUERHAFT if dauerhaft else 7 * 86400),
+                    "zuletzt": jetzt,
+                    "dauerhaft": dauerhaft,
+                }
+            ma.LOG.info("Weboberfläche: Anmeldung von %s.", ip)
+            self.send_response(303)
+            self.send_header("Set-Cookie", self.cookie_setzen(token, DAUERHAFT if dauerhaft else None))
+            self.send_header("Location", weiter)
+            self.end_headers()
+            return
+        with ANMELDE_SPERRE:
+            FEHLVERSUCHE.setdefault(ip, []).append(time.time())
+            anzahl = len(FEHLVERSUCHE[ip])
+        ma.LOG.warning("Weboberfläche: falsche Anmeldedaten von %s (%s. Versuch).", ip, anzahl)
+        time.sleep(1)  # bremst Passwort-Raten
+        self.login_seite("Benutzername oder Passwort falsch.", weiter, 401)
+
+    def abmelden(self) -> None:
+        token = self.sitzung()
+        if token:
+            with ANMELDE_SPERRE:
+                SITZUNGEN.pop(token, None)
+        self.send_response(303)
+        self.send_header("Set-Cookie", self.cookie_setzen("", 0))
+        self.send_header("Location", "/login")
+        self.end_headers()
 
     def senden(self, inhalt: bytes, status: int = 200) -> None:
         self.send_response(status)
@@ -271,6 +406,16 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(daten)
             return
+        if pfad == "/login":
+            if self.sitzung():
+                self.weiter("/")
+            else:
+                ziel = parse_qs(urlparse(self.path).query).get("weiter", ["/"])[-1]
+                self.login_seite(weiter=ziel)
+            return
+        if pfad == "/abmelden":
+            self.abmelden()
+            return
         if not self.angemeldet():
             return
         seiten = {
@@ -292,6 +437,9 @@ class Handler(BaseHTTPRequestHandler):
             self.senden(seite("Nicht gefunden", '<a href="/">Zur Übersicht</a>'), 404)
 
     def do_POST(self):
+        if urlparse(self.path).path == "/login":
+            self.a_login()
+            return
         if not self.angemeldet():
             return
         felder = self.formulardaten()
@@ -770,9 +918,9 @@ und nichts verschickt. Die E-Mails werden dabei an die eingestellte KI geschickt
         self.probe(f"Probelauf für „{postfach.name}“ fertig – nichts wurde gespeichert.", True, ergebnisse)
 
 
-def starten(config_pfad: Path, port: int, passwort: str) -> ThreadingHTTPServer:
+def starten(config_pfad: Path, port: int, passwort: str, benutzer: str = "admin") -> ThreadingHTTPServer:
     konfig = Konfig(config_pfad)
-    handler = type("H", (Handler,), {"konfig": konfig, "passwort": passwort})
+    handler = type("H", (Handler,), {"konfig": konfig, "passwort": passwort, "benutzer": benutzer})
     server = ThreadingHTTPServer(("0.0.0.0", port), handler)
     server.daemon_threads = True
     threading.Thread(target=server.serve_forever, name="webui", daemon=True).start()

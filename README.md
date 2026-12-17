@@ -33,12 +33,12 @@ Im Reiter **Apps** nach „Mail-Assistent“ suchen → **Installieren** → Web
 ### Andere Systeme (Docker)
 
 ```bash
-docker run -d --name mail-assistent --restart unless-stopped -p 8085:8085 -e WEB_PASSWORT=IhrPasswort -e TZ=Europe/Berlin -v /pfad/zu/mail-assistent:/config ghcr.io/andreas1116/mail-assistent:latest
+docker run -d --name mail-assistent --restart unless-stopped -p 8085:8085 -e WEB_BENUTZER=admin -e WEB_PASSWORT=IhrPasswort -e TZ=Europe/Berlin -v /pfad/zu/mail-assistent:/config ghcr.io/andreas1116/mail-assistent:latest
 ```
 
 ## Erste Schritte
 
-Weboberfläche öffnen: **http://SERVER-IP:8085**. Der Benutzername ist beliebig, das Passwort ist das Web-Passwort.
+Weboberfläche öffnen: **http://SERVER-IP:8085** und mit Web-Benutzer und Web-Passwort anmelden. Nach 5 falschen Versuchen ist die Anmeldung von diesem Gerät 15 Minuten gesperrt (ein Neustart des Containers hebt die Sperre auf). Zugangsdaten vergessen? Sie stehen in den Container-Einstellungen.
 
 1. **KI & Allgemein:** API-Schlüssel eintragen und auf **Testen** klicken. Absendernamen eintragen.
 2. **Postfächer:** Postfach hinzufügen (Adresse, IMAP-Server, Passwort) und auf **Verbindung testen** klicken.
@@ -51,8 +51,9 @@ Weboberfläche öffnen: **http://SERVER-IP:8085**. Der Benutzername ist beliebig
 
 | Einstellung | Standard | Bedeutung |
 |---|---|---|
-| Port `8085` | 8085 | Weboberfläche (nur im Heimnetz verwenden, nicht im Router freigeben) |
+| Port `8085` | 8085 | Weboberfläche (nicht direkt im Router freigeben – für Zugriff von unterwegs VPN oder Reverse-Proxy mit HTTPS verwenden, siehe unten) |
 | `/config` | `/mnt/user/appdata/mail-assistent` | Einstellungen, Wissensdatei, Protokoll |
+| `WEB_BENUTZER` | admin | Benutzername der Weboberfläche |
 | `WEB_PASSWORT` | – | Passwort der Weboberfläche. Ohne Passwort bleibt sie aus |
 | `TZ` | `Europe/Berlin` | Zeitzone |
 | `PUID` / `PGID` | `99` / `100` | Besitzer der Dateien (Unraid-Standard) |
@@ -70,6 +71,15 @@ vertrauenswürdige Benutzer freigeben.
 ## Aktualisieren
 
 Unraid → Docker → bei *mail-assistent* auf **„Update“** klicken. Einstellungen und Wissensdatei bleiben erhalten.
+
+## Zugriff von unterwegs
+
+Die Weboberfläche enthält alle Postfach-Passwörter und KI-Schlüssel. Am sichersten ist ein **VPN** (in Unraid eingebaut: WireGuard, oder Tailscale) – dann ist nichts aus dem Internet erreichbar.
+
+Wer sie per **Reverse-Proxy** (z. B. Nginx Proxy Manager) freigibt:
+- nur mit **HTTPS** (Let's Encrypt-Zertifikat, „Force SSL“),
+- ein langes Web-Passwort (mindestens 12 Zeichen) verwenden,
+- der Proxy muss `X-Forwarded-For` und `X-Forwarded-Proto` setzen (Nginx Proxy Manager macht das von selbst), damit die Sperre nach Fehlversuchen je Gerät greift und das Anmelde-Cookie nur über HTTPS gesendet wird.
 
 ## Lizenz
 

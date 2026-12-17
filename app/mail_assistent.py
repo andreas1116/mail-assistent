@@ -961,8 +961,11 @@ def weboberflaeche_starten(pfad: Path) -> None:
     sys.modules.setdefault("mail_assistent", sys.modules[__name__])
     import webui
 
-    webui.starten(pfad, port, passwort)
-    LOG.info("Weboberfläche läuft auf Port %s.", port)
+    benutzer = os.environ.get("WEB_BENUTZER", "").strip() or "admin"
+    webui.starten(pfad, port, passwort, benutzer)
+    LOG.info("Weboberfläche läuft auf Port %s (Benutzername: %s).", port, benutzer)
+    if len(passwort) < 12:
+        LOG.warning("Das Web-Passwort ist kurz – für Zugriff aus dem Internet bitte mindestens 12 Zeichen verwenden.")
 
 
 def vorlagen_anlegen(pfad: Path) -> None:
