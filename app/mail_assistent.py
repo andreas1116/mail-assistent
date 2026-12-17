@@ -699,6 +699,7 @@ def entwurf_bauen(msg: Message, antwort: str, original_text: str, von: str, abse
         entwurf["In-Reply-To"] = mid
         refs = " ".join(str(msg.get("References", "")).split())
         entwurf["References"] = f"{refs} {mid}".strip()
+    entwurf["X-Mail-Assistent"] = "Entwurf"  # Kennzeichen für die Entwürfe-Anzeige der Weboberfläche
     entwurf.set_content(antwort.rstrip() + "\n\n\n" + zitat(msg, original_text) + "\n")
     return entwurf
 
@@ -901,6 +902,47 @@ def probe_drucken(ergebnisse: list[dict]) -> None:
             print("-" * 70)
             print(f"Von: {e['von']}\nAn: {e['an']}\nBetreff: {e['betreff']}\n")
             print(e["inhalt"])
+
+
+def entwuerfe_auflisten(postfach: Postfach, anzahl: int = 30) -> dict:
+    """Liest die neuesten Entwürfe direkt vom Server (nur lesen, nichts wird verändert)."""
+    imap = verbinden(postfach)
+    try:
+        ordner = finde_entwuerfe_ordner(imap, postfach)
+        typ, daten = imap.select(imap_zitieren(ordner), readonly=True)
+        if typ != "OK":
+            raise RuntimeError(f"Ordner {mutf7_dekodieren(ordner)} kann nicht geöffnet werden.")
+        uids = alle_uids(imap)
+        liste = []
+        for uid in reversed(uids[-anzahl:]):
+            typ, d = imap.uid("FETCH", str(uid), "(BODY.PEEK[])")
+            roh = next((t[1] for t in d or [] if isinstance(t, tuple)), None) if typ == "OK" else None
+            if not roh:
+                continue
+            msg = email.message_from_bytes(roh, policy=email.policy.default)
+            try:
+                datum = email.utils.parsedate_to_datetime(str(msg.get("Date", ""))).astimezone()
+            except (TypeError, ValueError, IndexError):
+                datum = None
+            try:
+                text = mail_text(msg)
+            except Exception:  # defekte Entwürfe trotzdem auflisten
+                text = ""
+            liste.append({
+                "uid": uid,
+                "datum": datum,
+                "an": str(msg.get("To", "")),
+                "betreff": str(msg.get("Subject", "")),
+                "vom_assistenten": bool(msg.get("X-Mail-Assistent")),
+                "text": text,
+            })
+        liste.sort(key=lambda x: x["datum"].timestamp() if x["datum"] else 0, reverse=True)
+        return {"ordner": mutf7_dekodieren(ordner), "gesamt": len(uids), "entwuerfe": liste}
+    finally:
+        try:
+            imap.logout()
+        except (imaplib.IMAP4.error, OSError):
+            pass
 
 
 def verbindung_testen(postfach: Postfach) -> tuple[bool, str]:

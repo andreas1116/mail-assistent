@@ -164,7 +164,11 @@ CSS = """
 header{background:#3d2e12;color:#fff;padding:.7rem 1rem;display:flex;flex-wrap:wrap;gap:.3rem 1rem;align-items:center}
 header b{font-size:1.1rem;margin-right:1rem}header a{color:#f5d27a;text-decoration:none;padding:.2rem .4rem;border-radius:4px}
 header a.akt{background:#5c4519;color:#fff}header a.abmelden{margin-left:auto;color:#ddd}
-.login{max-width:380px;margin:2rem auto}.klein{font-size:.85rem;color:#666}main{max-width:980px;margin:0 auto;padding:1rem}
+.login{max-width:380px;margin:2rem auto}
+.entwurf{border-top:1px solid #eee;padding:.45rem 0}.entwurf summary{cursor:pointer;display:flex;flex-wrap:wrap;gap:.2rem .8rem;align-items:baseline}
+.entwurf .datum{color:#666;font-size:.9rem;min-width:8.5rem}.entwurf .betreff{font-weight:600;flex:1}.entwurf .an{color:#666;font-size:.9rem}
+.entwurf pre{white-space:pre-wrap;word-break:break-word;background:#faf8f3;border-radius:6px;padding:.7rem;font-size:.9rem;margin:.5rem 0 0}
+.marke{background:#c48a14;color:#fff;border-radius:4px;padding:0 .35rem;font-size:.75rem;font-weight:600;margin-left:.3rem}.klein{font-size:.85rem;color:#666}main{max-width:980px;margin:0 auto;padding:1rem}
 .karte{background:#fff;border-radius:8px;padding:1rem 1.2rem;margin:0 0 1rem;box-shadow:0 1px 3px rgba(0,0,0,.08)}
 h1{font-size:1.4rem;margin:.2rem 0 1rem}h2{font-size:1.1rem;margin:0 0 .7rem}
 table{border-collapse:collapse;width:100%}td,th{padding:.4rem .5rem;border-bottom:1px solid #eee;text-align:left;vertical-align:top}
@@ -183,6 +187,7 @@ details summary{cursor:pointer;font-weight:600;padding:.3rem 0}
 
 MENUE = [
     ("/", "Übersicht"),
+    ("/entwuerfe", "Entwürfe"),
     ("/protokoll", "Protokoll"),
     ("/wissen", "Wissen"),
     ("/postfaecher", "Postfächer"),
@@ -421,6 +426,7 @@ class Handler(BaseHTTPRequestHandler):
         seiten = {
             "/": self.uebersicht,
             "/protokoll": self.protokoll,
+            "/entwuerfe": self.entwuerfe,
             "/wissen": self.wissen,
             "/postfaecher": self.postfaecher,
             "/einstellungen": self.einstellungen,
@@ -488,6 +494,54 @@ class Handler(BaseHTTPRequestHandler):
         return self.konfig.pfad.parent
 
     # --- Übersicht ------------------------------------------------------
+
+    def entwuerfe(self):
+        """Zeigt die Entwürfe, die tatsächlich auf dem Mail-Server liegen (nur lesen)."""
+        einst = ma.lade_einstellungen(self.konfig.pfad)
+        postfaecher = [p for p in einst.postfaecher if p.aktiv]
+        from concurrent.futures import ThreadPoolExecutor
+
+        def holen(p):
+            try:
+                return p, ma.entwuerfe_auflisten(p), None
+            except Exception as ex:  # Fehler je Postfach anzeigen
+                return p, None, str(ex)
+
+        with ThreadPoolExecutor(max_workers=max(1, len(postfaecher))) as pool:
+            ergebnisse = list(pool.map(holen, postfaecher))
+        karten = []
+        for p, erg, fehler in ergebnisse:
+            kopf = f"<h2>{e(p.name)} – {e(p.adresse)}</h2>"
+            if fehler:
+                karten.append(f'<div class="karte">{kopf}<p class="fehler">Abruf fehlgeschlagen: {e(fehler)}</p></div>')
+                continue
+            zeilen = []
+            for d in erg["entwuerfe"]:
+                datum = d["datum"].strftime("%d.%m.%Y %H:%M") if d["datum"] else "–"
+                ki = ' <span class="marke">KI</span>' if d["vom_assistenten"] else ""
+                text = d["text"]
+                if len(text) > 4000:
+                    text = text[:4000] + "\n…"
+                zeilen.append(
+                    f"<details class=\"entwurf\"><summary><span class=\"datum\">{e(datum)}</span>"
+                    f"<span class=\"betreff\">{e(d['betreff'] or '(ohne Betreff)')}{ki}</span>"
+                    f"<span class=\"an\">an {e(d['an'] or '–')}</span></summary>"
+                    f"<pre>{e(text) or '(leer)'}</pre></details>"
+                )
+            mehr = (f'<p class="hinweis">Gezeigt werden die neuesten {len(erg["entwuerfe"])} von {erg["gesamt"]}.</p>'
+                    if erg["gesamt"] > len(erg["entwuerfe"]) else "")
+            liste = "".join(zeilen) or "<p>Keine Entwürfe vorhanden.</p>"
+            karten.append(
+                f'<div class="karte">{kopf}<p class="hinweis">Ordner „{e(erg["ordner"])}“ auf dem Server – '
+                f'{erg["gesamt"]} {"Entwurf" if erg["gesamt"] == 1 else "Entwürfe"}</p>{liste}{mehr}</div>'
+            )
+        if not postfaecher:
+            karten.append('<div class="karte">Kein aktives Postfach eingetragen.</div>')
+        info = ('<p class="hinweis">Diese Liste kommt direkt vom Mail-Server (Stand: '
+                f'{time.strftime("%H:%M:%S")}). Was hier steht, sehen auch Thunderbird, das Handy und das Webmail – '
+                'dort erscheint es manchmal erst nach dem Aktualisieren. „KI“ = vom Mail-Assistenten erstellt. '
+                'Hier wird nichts verändert.</p><p><a class="knopf" href="/entwuerfe">Aktualisieren</a></p>')
+        self.senden(seite("Entwürfe auf dem Server", info + "".join(karten), "/entwuerfe"))
 
     def uebersicht(self, meldung: str = "", ok: bool = True):
         s = ma.STATUS

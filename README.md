@@ -12,7 +12,7 @@ Sie lesen den Entwurf, korrigieren ihn und senden ihn selbst ab.
 - Jedes **IMAP-Postfach** (Strato, Gmail, GMX, web.de, IONOS …), beliebig viele Postfächer.
 - Verschiedene **KI-Anbieter**: Anthropic Claude, OpenAI, Google Gemini, Mistral oder lokal mit Ollama.
   Mehrere Modelle eintragbar, das aktive wird per Klick gewählt.
-- **Weboberfläche** mit Übersicht, Protokoll, Wissensdatei, Postfächern, KI-Einstellungen und Probelauf.
+- **Weboberfläche** mit Übersicht, Entwürfen auf dem Server, Protokoll, Wissensdatei, Postfächern, KI-Einstellungen und Probelauf.
 
 ## Installation auf Unraid
 
