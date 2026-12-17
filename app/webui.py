@@ -43,6 +43,20 @@ def e(wert) -> str:
 # ---------------------------------------------------------------------------
 
 
+def pw_feld(name: str, wert: str, platzhalter: str) -> str:
+    """Passwortfeld mit gespeichertem Wert und „Auge“-Knopf zum Anzeigen."""
+    return (
+        f'<div class="pw"><input type="password" name="{name}" value="{e(wert)}" '
+        f'autocomplete="new-password" placeholder="{e(platzhalter)}">'
+        '<button type="button" class="auge" title="Anzeigen / verbergen" aria-label="Anzeigen / verbergen" '
+        "onclick=\"var i=this.previousElementSibling;i.type=i.type==='password'?'text':'password';"
+        "this.classList.toggle('offen')\">"
+        '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2">'
+        '<path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7S1 12 1 12z"/><circle cx="12" cy="12" r="3"/>'
+        '<line class="strich" x1="3" y1="3" x2="21" y2="21"/></svg></button></div>'
+    )
+
+
 def toml_wert(w) -> str:
     if isinstance(w, bool):
         return "true" if w else "false"
@@ -105,6 +119,9 @@ class Konfig:
 # ---------------------------------------------------------------------------
 
 CSS = """
+.pw{display:flex;gap:.3rem;align-items:stretch}.pw input{flex:1;min-width:0}
+.pw .auge{padding:0 .55rem;margin:0;display:flex;align-items:center;cursor:pointer}
+.pw .auge .strich{display:none}.pw .auge.offen .strich{display:inline}
 *{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:#f6f4ef;color:#2b2b2b}
 header{background:#3d2e12;color:#fff;padding:.7rem 1rem;display:flex;flex-wrap:wrap;gap:.3rem 1rem;align-items:center}
 header b{font-size:1.1rem;margin-right:1rem}header a{color:#f5d27a;text-decoration:none;padding:.2rem .4rem;border-radius:4px}
@@ -301,7 +318,11 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             aktion(felder)
-        except Exception as ex:  # Fehler verständlich anzeigen statt abzubrechen
+        except ValueError as ex:  # Eingabefehler: freundlich melden, Eingaben bleiben per „Zurück“ erhalten
+            ma.LOG.warning("Weboberfläche: %s", ex)
+            zurueck = '<p><button type="button" onclick="history.back()">← Zurück und korrigieren</button></p>'
+            self.senden(seite("Bitte prüfen", zurueck, meldung=str(ex), ok=False), 400)
+        except Exception as ex:  # unerwartete Fehler verständlich anzeigen statt abzubrechen
             ma.LOG.exception("Fehler in der Weboberfläche")
             self.senden(seite("Fehler", '<a href="/">Zur Übersicht</a>', meldung=str(ex), ok=False), 500)
 
@@ -418,17 +439,17 @@ class Handler(BaseHTTPRequestHandler):
 
     def postfach_formular(self, i: int | None, p: dict) -> str:
         neu = i is None
-        pw_hinweis = "gespeichert ✓ – leer lassen, um es beizubehalten" if p.get("passwort") else "noch nicht eingetragen"
+        pw_hinweis = "" if p.get("passwort") else "noch nicht eingetragen"
         server_liste = "".join(f'<option value="{s}">' for s in SERVER_VORSCHLAEGE)
         felder = f"""
 <input type="hidden" name="index" value="{'' if neu else i}">
 <label class="zeile"><input type="checkbox" name="aktiv" {'checked' if p.get('aktiv', True) else ''}> aktiv (wird regelmäßig geprüft)</label>
 <div class="raster">
-<div><label>Name (kurz, ohne Leerzeichen)</label><input type="text" name="name" value="{e(p.get('name', ''))}" required pattern="[A-Za-z0-9_-]+"></div>
+<div><label>Name (frei wählbar, z. B. info)</label><input type="text" name="name" value="{e(p.get('name', ''))}" required maxlength="60"></div>
 <div><label>E-Mail-Adresse</label><input type="text" name="adresse" value="{e(p.get('adresse', ''))}" required></div>
 <div><label>IMAP-Server</label><input type="text" name="server" list="server" value="{e(p.get('server', 'imap.strato.de'))}" required><datalist id="server">{server_liste}</datalist></div>
 <div><label>Port</label><input type="number" name="port" value="{e(p.get('port', 993))}"></div>
-<div><label>Passwort</label><input type="password" name="passwort" autocomplete="new-password" placeholder="{e(pw_hinweis)}"></div>
+<div><label>Passwort</label>{pw_feld("passwort", p.get("passwort", ""), pw_hinweis)}</div>
 <div><label>Benutzername (nur falls anders als Adresse)</label><input type="text" name="benutzer" value="{e(p.get('benutzer', ''))}"></div>
 </div>
 <details><summary>Weitere Optionen</summary>
@@ -467,8 +488,10 @@ class Handler(BaseHTTPRequestHandler):
         idx = f.get("index", "")
         alt = liste[int(idx)] if idx.isdigit() and int(idx) < len(liste) else {}
         name = f.get("name", "").strip()
-        if not name or not all(c.isalnum() or c in "_-" for c in name):
-            raise ValueError("Der Name darf nur Buchstaben, Ziffern, - und _ enthalten.")
+        if not name:
+            raise ValueError("Bitte einen Namen für das Postfach eintragen.")
+        if any(not c.isprintable() for c in name) or len(name) > 60:
+            raise ValueError("Der Name darf höchstens 60 Zeichen lang sein und keine Steuerzeichen enthalten.")
         for j, p in enumerate(liste):
             if p.get("name") == name and str(j) != idx:
                 raise ValueError(f"Es gibt schon ein Postfach mit dem Namen „{name}“.")
@@ -537,7 +560,7 @@ class Handler(BaseHTTPRequestHandler):
         aufwand = k.get("aufwand", "low")
         aopt = "".join(f'<option {"selected" if a == aufwand else ""}>{a}</option>' for a in ("low", "medium", "high"))
         if k.get("api_schluessel"):
-            hinweis = "gespeichert ✓ – leer lassen, um ihn beizubehalten"
+            hinweis = ""
         else:
             hinweis = "leer = Schlüssel eines anderen Eintrags mit gleichem Anbieter verwenden"
         felder = f"""<input type="hidden" name="index" value="{'' if neu else i}">
@@ -545,7 +568,7 @@ class Handler(BaseHTTPRequestHandler):
 <div><label>Bezeichnung</label><input type="text" name="name" value="{e(k.get('name', ''))}" required placeholder="z. B. Claude Haiku"></div>
 <div><label>Anbieter</label><select name="anbieter">{opt}</select></div>
 <div><label>Modell</label><input type="text" name="modell" list="modelle" value="{e(k.get('modell', ''))}" required><datalist id="modelle">{vorschlaege}</datalist></div>
-<div><label>API-Schlüssel</label><input type="password" name="api_schluessel" autocomplete="new-password" placeholder="{e(hinweis)}"></div>
+<div><label>API-Schlüssel</label>{pw_feld("api_schluessel", k.get("api_schluessel", ""), hinweis)}</div>
 <div><label>Aufwand (nur Anthropic)</label><select name="aufwand">{aopt}</select></div>
 <div><label>Basis-URL (nur Ollama / eigene Server)</label><input type="text" name="basis_url" value="{e(k.get('basis_url', ''))}" placeholder="z. B. http://192.168.1.10:11434/v1"></div>
 </div>"""
@@ -635,8 +658,12 @@ class Handler(BaseHTTPRequestHandler):
             "aufwand": f.get("aufwand", "low"),
             "aktiv": bool(alt and alt.get("aktiv")) or not profile,
         })
+        # Das Feld zeigt den gespeicherten Schlüssel; wer es leert, will ihn entfernen
+        # (dann gilt der Schlüssel eines anderen Eintrags mit gleichem Anbieter).
         if f.get("api_schluessel", "").strip():
             k["api_schluessel"] = f["api_schluessel"].strip()
+        else:
+            k.pop("api_schluessel", None)
         if f.get("basis_url", "").strip():
             k["basis_url"] = f["basis_url"].strip()
         else:
