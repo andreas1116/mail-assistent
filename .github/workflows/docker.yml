@@ -42,3 +42,6 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          # ohne Zusatz-Manifeste (Provenance/SBOM), sonst zeigt Unraid bei Updates „nicht verfügbar“
+          provenance: false
+          sbom: false
