@@ -65,7 +65,7 @@ def gesperrt_bis(ip: str) -> float:
             return alle[-MAX_FEHLER_GESAMT] + SPERR_FENSTER
     return 0.0
 
-ANBIETER = ["anthropic", "openai", "gemini", "mistral", "ollama"]
+ANBIETER = ["anthropic", *ma.OPENAI_KOMPATIBEL]  # openai, gemini, mistral, groq, openrouter, ollama, andere
 MODELL_VORSCHLAEGE = {
     "anthropic": ["claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5"],
 }
@@ -183,6 +183,9 @@ button.grau{background:#777}button.rot{background:#b3261e}.hinweis{color:#666;fo
 .meldung.ok{background:#e6f4ea}.meldung.fehler{background:#fce8e6}
 pre{background:#faf9f6;border:1px solid #eee;border-radius:6px;padding:.7rem;white-space:pre-wrap;word-break:break-word;font-size:.85rem;margin:.3rem 0}
 .log div{font-family:ui-monospace,Consolas,monospace;font-size:.82rem;padding:.1rem 0;border-bottom:1px solid #f3f3f3;word-break:break-word}
+.zentrale{display:grid;grid-template-columns:1fr 1.2fr;gap:0 1rem;align-items:start}@media(max-width:800px){.zentrale{grid-template-columns:1fr}}
+pre.mailtext{font-family:inherit;font-size:1rem;white-space:pre-wrap;word-break:break-word;background:#faf8f3;border-radius:6px;padding:.7rem;font-size:.9rem;max-height:60vh;overflow:auto}
+textarea.antwort{font-family:inherit;font-size:1rem;line-height:1.4}
 .raster{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:0 1rem}
 details summary{cursor:pointer;font-weight:600;padding:.3rem 0}
 """
@@ -428,7 +431,8 @@ class Handler(BaseHTTPRequestHandler):
         seiten = {
             "/": self.uebersicht,
             "/protokoll": self.protokoll,
-            "/entwuerfe": self.entwuerfe,
+            "/entwuerfe": self.entwuerfe_get,
+            "/entwurf": self.entwurf_get,
             "/wissen": self.wissen,
             "/postfaecher": self.postfaecher,
             "/einstellungen": self.einstellungen,
@@ -466,6 +470,7 @@ class Handler(BaseHTTPRequestHandler):
             "/allgemein": self.a_allgemein,
             "/protokoll/loeschen": self.a_protokoll_loeschen,
             "/probe": self.a_probe,
+            "/entwurf/aktion": self.a_entwurf,
             "/datei": self.a_datei,
         }
         aktion = aktionen.get(urlparse(self.path).path)
@@ -497,8 +502,8 @@ class Handler(BaseHTTPRequestHandler):
 
     # --- Übersicht ------------------------------------------------------
 
-    def entwuerfe(self):
-        """Zeigt die Entwürfe, die tatsächlich auf dem Mail-Server liegen (nur lesen)."""
+    def entwuerfe(self, meldung: str = "", ok: bool = True):
+        """Zeigt die Entwürfe, die tatsächlich auf dem Mail-Server liegen."""
         einst = ma.lade_einstellungen(self.konfig.pfad)
         postfaecher = [p for p in einst.postfaecher if p.aktiv]
         from concurrent.futures import ThreadPoolExecutor
@@ -528,7 +533,8 @@ class Handler(BaseHTTPRequestHandler):
                     f"<details class=\"entwurf\"><summary><span class=\"datum\">{e(datum)}</span>"
                     f"<span class=\"betreff\">{e(d['betreff'] or '(ohne Betreff)')}{ki}</span>"
                     f"<span class=\"an\">an {e(d['an'] or '–')}</span></summary>"
-                    f"<pre>{e(text) or '(leer)'}</pre></details>"
+                    f"<pre>{e(text) or '(leer)'}</pre>"
+                    f"<a class=\"knopf\" href=\"/entwurf?p={einst.postfaecher.index(p)}&uid={d['uid']}\">Bearbeiten / Senden</a></details>"
                 )
             mehr = (f'<p class="hinweis">Gezeigt werden die neuesten {len(erg["entwuerfe"])} von {erg["gesamt"]}.</p>'
                     if erg["gesamt"] > len(erg["entwuerfe"]) else "")
@@ -542,8 +548,98 @@ class Handler(BaseHTTPRequestHandler):
         info = ('<p class="hinweis">Diese Liste kommt direkt vom Mail-Server (Stand: '
                 f'{time.strftime("%H:%M:%S")}). Was hier steht, sehen auch Thunderbird, das Handy und das Webmail – '
                 'dort erscheint es manchmal erst nach dem Aktualisieren. „KI“ = vom Mail-Assistenten erstellt. '
-                'Hier wird nichts verändert.</p><p><a class="knopf" href="/entwuerfe">Aktualisieren</a></p>')
-        self.senden(seite("Entwürfe auf dem Server", info + "".join(karten), "/entwuerfe"))
+                'Entwurf aufklappen → „Bearbeiten / Senden“.</p><p><a class="knopf" href="/entwuerfe">Aktualisieren</a></p>')
+        self.senden(seite("Entwürfe", info + "".join(karten), "/entwuerfe", meldung, ok))
+
+    # --- Antwort-Zentrale -------------------------------------------------
+
+    def entwuerfe_get(self):
+        info = parse_qs(urlparse(self.path).query).get("info", [""])[-1][:300]
+        self.entwuerfe(info, True)
+
+    def entwurf_get(self):
+        q = parse_qs(urlparse(self.path).query)
+        self.entwurf_seite("Gespeichert." if q.get("gespeichert") else "")
+
+    def postfach_aus_index(self, wert: str):
+        einst = ma.lade_einstellungen(self.konfig.pfad)
+        try:
+            return einst, einst.postfaecher[int(wert)]
+        except (ValueError, IndexError):
+            raise ValueError("Postfach nicht gefunden.") from None
+
+    def entwurf_seite(self, meldung: str = "", ok: bool = True, felder: dict | None = None):
+        q = parse_qs(urlparse(self.path).query)
+        f = felder or {k: v[-1] for k, v in q.items()}
+        einst, p = self.postfach_aus_index(f.get("p", ""))
+        uid = int(f.get("uid") or 0)
+        d = ma.entwurf_laden(p, uid)
+        an = f.get("an", d["an"]) if felder else d["an"]
+        betreff = f.get("betreff", d["betreff"]) if felder else d["betreff"]
+        text = f.get("text", d["text"]) if felder else d["text"]
+        o = d["original"]
+        if o is not None:
+            anh = f'<p class="hinweis">Anhänge: {e(", ".join(d["original_anhaenge"]))}</p>' if d["original_anhaenge"] else ""
+            links = (f'<div class="karte"><h2>Eingegangene E-Mail</h2><table>'
+                     f'<tr><td>Von</td><td>{e(o.get("From", ""))}</td></tr>'
+                     f'<tr><td>Datum</td><td>{e(o.get("Date", ""))}</td></tr>'
+                     f'<tr><td>Betreff</td><td>{e(o.get("Subject", ""))}</td></tr></table>{anh}'
+                     f'<pre class="mailtext">{e(d["original_text"])}</pre></div>')
+        else:
+            links = '<div class="karte"><h2>Eingegangene E-Mail</h2><p class="hinweis">Nicht im Posteingang gefunden (verschoben oder gelöscht?). Der Entwurf kann trotzdem bearbeitet und gesendet werden; „Neu entwerfen“ geht nicht.</p></div>'
+        warn = ""
+        if d["anhaenge"]:
+            warn = '<p class="fehler">Dieser Entwurf hat Anhänge – bitte im Mailprogramm bearbeiten.</p>'
+        elif d["html"]:
+            warn = '<p class="warn">Hinweis: Dieser Entwurf hat eine Formatierung (HTML). Beim Speichern oder Senden wird er als reiner Text verschickt.</p>'
+        knoepfe = "" if d["anhaenge"] else (
+            '<button type="submit" name="aktion" value="senden" onclick="return confirm(\'E-Mail jetzt wirklich senden?\')">Senden</button>'
+            '<button type="submit" name="aktion" value="speichern" class="grau">Als Entwurf speichern</button>'
+            '<button type="submit" name="aktion" value="loeschen" class="rot" formnovalidate onclick="return confirm(\'Entwurf wirklich löschen?\')">Löschen</button>'
+        )
+        neu_knopf = "" if (o is None or d["anhaenge"]) else (
+            '<label>Anweisung an die KI (optional)</label>'
+            '<input type="text" name="hinweis" placeholder="z. B. kürzer, Preis 8 € nennen, Abholung Samstag anbieten" value="">'
+            '<button type="submit" name="aktion" value="neu" class="grau" formnovalidate>Neu entwerfen lassen</button>'
+        )
+        rechts = f"""<div class="karte"><h2>Antwort{' <span class="marke">KI</span>' if d['vom_assistenten'] else ''}</h2>{warn}
+<form method="post" action="/entwurf/aktion"><input type="hidden" name="csrf" value="{CSRF}">
+<input type="hidden" name="p" value="{e(f.get('p', ''))}"><input type="hidden" name="uid" value="{uid}">
+<label>An</label><input type="text" name="an" value="{e(an)}" required>
+<label>Betreff</label><input type="text" name="betreff" value="{e(betreff)}">
+<label>Text</label><textarea name="text" rows="20" class="antwort">{e(text)}</textarea>
+<div>{knoepfe}</div>{neu_knopf}</form>
+<p class="hinweis">Postfach „{e(p.name)}“ – gesendet wird über {e(p.smtp)}:{p.smtp_port}; die E-Mail landet danach im Ordner „Gesendet“, der Entwurf wird gelöscht.</p></div>"""
+        inhalt = f'<p><a href="/entwuerfe">← Alle Entwürfe</a></p><div class="zentrale">{links}{rechts}</div>'
+        self.senden(seite("Antwort bearbeiten", inhalt, "/entwuerfe", meldung, ok))
+
+    def a_entwurf(self, f):
+        einst, p = self.postfach_aus_index(f.get("p", ""))
+        uid = int(f.get("uid") or 0)
+        aktion = f.get("aktion", "")
+        if aktion == "senden":
+            meldung = ma.entwurf_senden(p, uid, f.get("an", ""), f.get("betreff", ""), f.get("text", ""))
+            self.weiter("/entwuerfe?info=" + quote(meldung, safe=""))
+        elif aktion == "speichern":
+            neu_uid = ma.entwurf_speichern(p, uid, f.get("an", ""), f.get("betreff", ""), f.get("text", ""))
+            if neu_uid:
+                self.weiter(f"/entwurf?p={f.get('p')}&uid={neu_uid}&gespeichert=1")
+            else:
+                self.weiter("/entwuerfe?info=" + quote("Entwurf gespeichert.", safe=""))
+        elif aktion == "loeschen":
+            ma.entwurf_loeschen(p, uid)
+            ma.LOG.info("[%s] Entwurf gelöscht (Antwort-Zentrale).", p.name)
+            self.weiter("/entwuerfe?info=" + quote("Entwurf gelöscht.", safe=""))
+        elif aktion == "neu":
+            ki = ma.KI(einst.ki)
+            try:
+                text = ma.neu_entwerfen(p, uid, einst, ki, f.get("hinweis", ""))
+            except ma.KIFehler as ex:
+                raise ValueError(str(ex)) from ex
+            f = dict(f, text=text)
+            self.entwurf_seite("Neuer Vorschlag der KI – noch NICHT gespeichert. Prüfen, dann senden oder speichern.", True, f)
+        else:
+            raise ValueError("Unbekannte Aktion.")
 
     def uebersicht(self, meldung: str = "", ok: bool = True):
         s = ma.STATUS
@@ -660,6 +756,9 @@ class Handler(BaseHTTPRequestHandler):
 <label>Weitere Adressen dieses Postfachs (mit Komma getrennt)</label><input type="text" name="weitere_adressen" value="{e(', '.join(p.get('weitere_adressen', [])))}">
 <label>Entwürfe-Ordner (leer = automatisch)</label><input type="text" name="entwuerfe_ordner" value="{e(p.get('entwuerfe_ordner', ''))}">
 <label>Absendername (leer = wie unter „KI &amp; Allgemein“)</label><input type="text" name="absender_name" value="{e(p.get('absender_name', ''))}">
+<div class="raster"><div><label>Postausgang (SMTP, leer = automatisch, z. B. smtp.strato.de)</label><input type="text" name="smtp_server" value="{e(p.get('smtp_server', ''))}"></div>
+<div><label>SMTP-Port (465 = SSL, 587 = STARTTLS)</label><input type="number" name="smtp_port" value="{e(p.get('smtp_port', 465))}"></div>
+<div><label>Gesendet-Ordner (leer = automatisch)</label><input type="text" name="gesendet_ordner" value="{e(p.get('gesendet_ordner', ''))}"></div></div>
 <label class="zeile"><input type="checkbox" name="nur_an_diese_adressen" {'checked' if p.get('nur_an_diese_adressen') else ''}> nur E-Mails beantworten, die direkt an dieses Postfach gingen (für Gmail mit abgerufenen Fremd-Postfächern)</label>
 </details>"""
         teile = formular("/postfach/speichern", felder, "Hinzufügen" if neu else "Speichern")
@@ -711,7 +810,11 @@ class Handler(BaseHTTPRequestHandler):
         )
         if f.get("passwort"):
             neu["passwort"] = f["passwort"]
-        for feld in ("benutzer", "entwuerfe_ordner", "absender_name"):
+        if int(f.get("smtp_port") or 465) != 465:
+            neu["smtp_port"] = int(f["smtp_port"])
+        else:
+            neu.pop("smtp_port", None)
+        for feld in ("benutzer", "entwuerfe_ordner", "absender_name", "smtp_server", "gesendet_ordner"):
             wert = f.get(feld, "").strip()
             if wert:
                 neu[feld] = wert
@@ -774,7 +877,7 @@ class Handler(BaseHTTPRequestHandler):
 <div><label>Modell</label><input type="text" name="modell" list="modelle" value="{e(k.get('modell', ''))}" required><datalist id="modelle">{vorschlaege}</datalist></div>
 <div><label>API-Schlüssel</label>{pw_feld("api_schluessel", k.get("api_schluessel", ""), hinweis)}</div>
 <div><label>Aufwand (nur Anthropic)</label><select name="aufwand">{aopt}</select></div>
-<div><label>Basis-URL (nur Ollama / eigene Server)</label><input type="text" name="basis_url" value="{e(k.get('basis_url', ''))}" placeholder="z. B. http://192.168.1.10:11434/v1"></div>
+<div><label>Basis-URL (leer = Standard des Anbieters; bei „andere“ Pflicht)</label><input type="text" name="basis_url" list="basis_urls" value="{e(k.get('basis_url', ''))}" placeholder="z. B. https://api.groq.com/openai/v1"><datalist id="basis_urls">{"".join(f'<option value="{e(u)}">' for u in ma.OPENAI_KOMPATIBEL.values() if u)}</datalist></div>
 </div>"""
         teile = formular("/ki/speichern", felder, "Hinzufügen" if neu else "Speichern")
         if not neu:
@@ -813,7 +916,7 @@ class Handler(BaseHTTPRequestHandler):
             titel = f"{e(k.get('name', ''))}" + (' <span class="ok">✓ aktiv</span>' if j == aktiv else "")
             inhalt += f'<div class="karte"><details {"open" if j == aktiv else ""}><summary>{titel}</summary>{self.profil_formular(j, k, profile)}</details></div>'
         inhalt += f'<div class="karte"><details {"open" if not profile else ""}><summary>➕ Weiteres KI-Modell hinzufügen</summary>{self.profil_formular(None, {}, profile)}</details></div>'
-        inhalt += '<p class="hinweis">Claude: claude-haiku-5-5 (sehr günstig), claude-sonnet-5-5 (bessere Texte), claude-opus-5-5 (am stärksten). Bei Gemini, OpenAI, Mistral den Modellnamen laut Anbieter eintragen.</p>'
+        inhalt += '<p class="hinweis">Claude: claude-haiku-5-5 (sehr günstig), claude-sonnet-5-5 (bessere Texte), claude-opus-5-5 (am stärksten). Bei Gemini, OpenAI, Mistral, Groq und OpenRouter den Modellnamen laut Anbieter eintragen (bei OpenRouter mit Präfix, z. B. „anthropic/…“ oder „google/…“). Jeder andere Dienst mit OpenAI-kompatibler Schnittstelle: Anbieter „andere“ wählen und dessen Basis-URL eintragen.</p>'
 
         allg = roh.get("allgemein", {})
         felder = f"""<div class="raster">

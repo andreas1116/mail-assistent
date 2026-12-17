@@ -12,6 +12,8 @@ Sie lesen den Entwurf, korrigieren ihn und senden ihn selbst ab.
 - Jedes **IMAP-Postfach** (Strato, Gmail, GMX, web.de, IONOS …), beliebig viele Postfächer.
 - Verschiedene **KI-Anbieter**: Anthropic Claude, OpenAI, Google Gemini, Mistral oder lokal mit Ollama.
   Mehrere Modelle eintragbar, das aktive wird per Klick gewählt.
+- **Antwort-Zentrale** in der Weboberfläche: Kundenmail und KI-Entwurf nebeneinander, Text bearbeiten, mit einer Anweisung neu entwerfen lassen („kürzer“, „Preis nennen“) und direkt senden. Alles bleibt auf dem Mail-Server: Die gesendete Mail liegt danach in „Gesendet“, das Original ist als beantwortet markiert – sichtbar auch in Thunderbird und auf dem Handy. Gesendet wird nur per Klick.
+- **KI-Anbieter:** Claude (Anthropic), OpenAI, Gemini, Mistral, Groq, OpenRouter, Ollama und jeder andere Dienst mit OpenAI-kompatibler Schnittstelle (Anbieter „andere“ + Basis-URL).
 - **Weboberfläche** mit Übersicht, Entwürfen auf dem Server, Protokoll, Wissensdatei, Postfächern, KI-Einstellungen und Probelauf.
 
 ## Installation auf Unraid
